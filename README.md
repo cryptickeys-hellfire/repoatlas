@@ -32,7 +32,9 @@ Build the static site with `npm run build`. The output is in `dist/`.
 
 ## Deploy to Vercel
 
-Import this repository from GitHub in Vercel. Use the Vite framework preset (or leave framework detection on automatic), set the build command to `npm run build`, and the output directory to `dist`. No server environment variables or backend services are required.
+The live site is https://repoatlas-kappa.vercel.app. Vercel is connected to this repository, so every push to `main` updates it. Other branches get their own preview deployment.
+
+To deploy your own copy, import the repository in Vercel. `vercel.json` selects the Vite preset, which runs `npm run build` and serves `dist`. No environment variables or backend services are required.
 
 ## Architecture
 
