@@ -8,7 +8,7 @@ Run the app and select **Overview**, **Routes & entry points**, **Modules**, **T
 
 The dependency map centers on the selected file. Brown marks files that use it and blue marks files it imports.
 
-- **3D** shows up to two hops in each direction, in layers. Drag to orbit, or use the rotate, zoom, and reset buttons. Large neighborhoods are trimmed, and the map says how many nearby files are not drawn.
+- **3D** shows up to two hops in each direction, in layers. Drag to orbit, or use the rotate, zoom, and reset buttons. Smaller maps turn slowly until you point at them or press pause, and stay still when your system asks for reduced motion. Large neighborhoods are trimmed, and the map says how many nearby files are not drawn.
 - **Folders**, in 3D, groups the project into up to 20 folders, sized by file count, with importers before what they import. It is the clearest view of a large project.
 - **All files**, in 3D, lays out up to 240 linked files the same way.
 - **2D** shows direct connections. It is the default when your system asks for reduced motion, and the fallback when WebGL is unavailable.

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type ReactNode } from 'react'
 import { AnimatePresence, motion, MotionConfig } from 'motion/react'
 import '@fontsource-variable/overpass'
 import '@fontsource-variable/overpass-mono'
@@ -8,7 +8,9 @@ import { demoRepository } from './demo'
 import { fileName, importCycles, mostConnected, plural, startingFile, unimportedFiles } from './graph'
 import { directoryPicker, MAX_FILES, readDirectory, readDroppedFolder, readFileList, readZip, type Project } from './importer'
 import { forgetProject, rememberSelection, saveProject, savedSelection, type SavedProject } from './storage'
+import { playEntrance } from './entrance'
 import SearchDialog from './components/SearchDialog'
+import { Drawing } from './components/ui'
 import { ChecksView, ModulesView, Overview, reveal, RoutesView, TestsView, type View } from './views'
 
 const isMac = /mac|iphone|ipad/i.test(navigator.platform)
@@ -35,6 +37,7 @@ export default function App({ saved }: { saved?: SavedProject }) {
   const folderRef = useRef<HTMLInputElement>(null)
   const zipRef = useRef<HTMLInputElement>(null)
   const shellRef = useRef<HTMLDivElement>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
   const hubs = useMemo(() => mostConnected(repo, 5), [repo])
   const issues = useMemo(() => importCycles(repo).length + unimportedFiles(repo).length + repo.files.reduce((total, file) => total + file.unresolved.length, 0), [repo])
@@ -50,6 +53,7 @@ export default function App({ saved }: { saved?: SavedProject }) {
     return () => { window.removeEventListener('keydown', shortcut); window.removeEventListener('popstate', navigate) }
   }, [])
 
+  useLayoutEffect(() => playEntrance(pageRef.current!), [view, repo.name])
   useEffect(() => { if (repo.source === 'local') rememberSelection(selectedPath) }, [repo, selectedPath])
 
   function openSearch() { if (!shellRef.current?.inert) returnFocus.current = document.activeElement as HTMLElement | null; setSearchOpen(true) }
@@ -167,24 +171,24 @@ export default function App({ saved }: { saved?: SavedProject }) {
       </header>
 
       <aside className="sidebar">
-        <nav className="side-nav" aria-label="Views">{VIEWS.map(({ id, label, short, icon: Icon }) => <button key={id} className="nav-item" aria-label={label} aria-current={view === id ? 'page' : undefined} onClick={() => show(id)}><Icon size={18} aria-hidden="true" /><span className="nav-long">{label}</span><span className="nav-short">{short}</span>{counts[id] !== undefined && <small>{counts[id]}</small>}</button>)}</nav>
+        <nav className="side-nav" aria-label="Views" style={{ '--tab': VIEWS.indexOf(current) } as CSSProperties}>{VIEWS.map(({ id, label, short, icon: Icon }) => <button key={id} className="nav-item" aria-label={label} aria-current={view === id ? 'page' : undefined} onClick={() => show(id)}><Icon size={18} aria-hidden="true" /><span className="nav-long">{label}</span><span className="nav-short">{short}</span>{counts[id] !== undefined && <small>{counts[id]}</small>}</button>)}</nav>
         {hubs.length > 0 && <div className="side-files"><h2>Most connected</h2>{hubs.map((hub) => <button key={hub.path} title={`${hub.path}: used by ${hub.usedBy}, imports ${hub.imports}`} className="side-file" aria-current={hub.path === selected?.path || undefined} onClick={() => select(hub.path)}><span>{fileName(hub.path)}</span><small>{hub.usedBy + hub.imports}</small></button>)}</div>}
         <p className="privacy">Your files stay in this browser. Nothing is uploaded.</p>
       </aside>
 
       <main className="content" id="content" tabIndex={-1}>
         <div className="page-heading">
-          <div className="heading-copy"><h1>{view === 'overview' ? repo.name : current.label}</h1><p>{subtitleFor(view, repo)}</p>{view === 'overview' && repo.source === 'demo' && <p>This is a small sample. Open your own project to map it.</p>}</div>
+          <div className="heading-copy"><h1 key={`${view}:${repo.name}`}><span>{view === 'overview' ? repo.name : current.label}</span></h1><p>{subtitleFor(view, repo)}</p>{view === 'overview' && repo.source === 'demo' && <p>This is a small sample. Open your own project to map it.</p>}</div>
           {repo.source === 'local' && <div className="project-actions">{directory && <button className="button" onClick={() => void rescan()} disabled={busy} title="Read the folder again after editing files">Rescan</button>}<button className="button" onClick={closeProject} disabled={busy} title="Close this project and delete the copy kept in this browser">Close project</button></div>}
           {view === 'overview' && <div className="heading-import"><button className="button button-primary" onClick={() => zipRef.current?.click()} disabled={busy}><FileArchive size={16} aria-hidden="true" />Import ZIP</button><button className="button" onClick={() => void chooseFolder()} disabled={busy}><FolderOpen size={16} aria-hidden="true" />Open project</button></div>}
         </div>
         <div aria-live="polite">
           <AnimatePresence initial={false}>
-            {busy && <Feedback key="busy"><span className="spinner" />Reading files and mapping imports</Feedback>}
+            {busy && <Feedback key="busy"><Drawing />Reading files and mapping imports</Feedback>}
             {notice && <Feedback key="notice" error={notice.error}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss message"><X size={16} /></button></Feedback>}
           </AnimatePresence>
         </div>
-        <div key={`${view}:${repo.analyzedAt}`}>
+        <div ref={pageRef} key={`${view}:${repo.analyzedAt}`}>
           {view === 'overview' && <Overview {...viewProps} />}
           {view === 'routes' && <RoutesView {...viewProps} />}
           {view === 'modules' && <ModulesView {...viewProps} />}
@@ -205,4 +209,4 @@ function subtitleFor(view: View, repo: RepoModel) {
   return [plural(repo.files.length, 'file'), plural(repo.edges.length, 'internal import'), plural(repo.routes.length, 'route'), plural(exported, 'export'), plural(repo.tests.length, 'test file')].join(', ')
 }
 
-function Feedback({ error, children }: { error?: boolean; children: ReactNode }) { return <motion.div className={`notice ${error ? 'notice-error' : ''}`} role={error ? 'alert' : undefined} initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.16 }}>{children}</motion.div> }
+function Feedback({ error, children }: { error?: boolean; children: ReactNode }) { return <motion.div className={`notice ${error ? 'notice-error' : ''}`} role={error ? 'alert' : undefined} initial={{ clipPath: 'inset(0 100% 0 0)' }} animate={{ clipPath: 'inset(0 0% 0 0)' }} exit={{ opacity: 0 }} transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}>{children}</motion.div> }

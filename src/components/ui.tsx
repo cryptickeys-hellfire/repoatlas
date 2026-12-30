@@ -6,6 +6,11 @@ export function PanelHeader({ title, meta, action }: { title: string; meta?: str
   return <div className="panel-header"><h2>{title}</h2>{meta && <span className="panel-meta">{meta}</span>}{action && <div className="panel-action">{action}</div>}</div>
 }
 
+/** The survey mark, drawn by hand over and over while something loads. */
+export function Drawing() {
+  return <svg className="drawing" width="24" height="22" viewBox="0 0 24 22" aria-hidden="true"><path pathLength={1} d="M12 2 22.5 20.5h-21Z" /><circle cx="12" cy="14.4" r="2.7" /></svg>
+}
+
 export function EmptyState({ title, text, action }: { title: string; text: string; action?: ReactNode }) {
   return <div className="empty-state"><strong>{title}</strong><p>{text}</p>{action}</div>
 }

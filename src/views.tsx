@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties } from 'react'
 import { ArrowRight, ChevronDown } from 'lucide-react'
 import type { RepoFile, RepoModel } from './analyzer'
 import { fileName, folderName, furthestFrom, importCycles, plural, tracePath, unimportedFiles } from './graph'
@@ -58,6 +58,17 @@ function TracePanel({ repo, selected, onSelect }: Pick<ViewProps, 'repo' | 'sele
   const [start, setStart] = useState(() => [...repo.entrypoints, ...repo.routes.map((route) => route.file)].sort((a, b) => traceLength(repo, b) - traceLength(repo, a))[0] ?? selected?.path ?? '')
   const [end, setEnd] = useState(() => furthestFrom(repo, start))
   const path = useMemo(() => tracePath(repo, start, end), [repo, start, end])
+  const stepsRef = useRef<HTMLOListElement>(null)
+  // The route is drawn stop by stop once it can be seen.
+  useLayoutEffect(() => {
+    const steps = stepsRef.current
+    if (!steps) return
+    const draw = () => steps.setAttribute('data-draw', '')
+    if (steps.getBoundingClientRect().top < window.innerHeight) { draw(); return }
+    const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) { observer.disconnect(); draw() } })
+    observer.observe(steps)
+    return () => observer.disconnect()
+  }, [path])
   const startOptions = useMemo(() => {
     const listed = new Set([...starts.map((item) => item.file), ...repo.entrypoints])
     const entries = repo.entrypoints.filter((path) => !starts.some((item) => item.file === path))
@@ -71,7 +82,7 @@ function TracePanel({ repo, selected, onSelect }: Pick<ViewProps, 'repo' | 'sele
       <label><span>Follow to</span><span className="select"><select value={end} onChange={(event) => setEnd(event.target.value)}>{endOptions}</select><ChevronDown size={16} aria-hidden="true" /></span></label>
       <p className="trace-count" role="status">{path.length ? <><strong>{path.length - 1}</strong> {path.length === 2 ? 'hop' : 'hops'}, shortest path</> : 'No path found'}</p>
     </div>
-    {path.length ? <ol className="trace-steps">{path.map((step) => <li key={step}>
+    {path.length ? <ol className="trace-steps" ref={stepsRef} key={path.join()} style={{ '--pace': `${Math.min(0.14, 1.1 / path.length)}s` } as CSSProperties}>{path.map((step, index) => <li key={step} style={{ '--step': index } as CSSProperties}>
       <button className="trace-step" title={step} aria-current={step === selected?.path || undefined} onClick={() => onSelect(step)}><span className="file-label"><strong>{fileName(step)}</strong><small>{folderName(step)}</small></span></button>
     </li>)}</ol> : <EmptyState title="These files aren’t connected" text="No chain of imports leads from the first file to the second. Try another destination, or swap them." action={<button className="button" onClick={() => { setStart(end); setEnd(start) }}>Swap files</button>} />}
   </section>

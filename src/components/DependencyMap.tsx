@@ -1,15 +1,22 @@
 import { Component, lazy, Suspense, useMemo, useState, type ReactNode } from 'react'
+import { motion } from 'motion/react'
 import { ArrowDown } from 'lucide-react'
 import type { RepoFile, RepoModel } from '../analyzer'
 import { fileName, folderName, neighbourhood, plural } from '../graph'
 import type { MapScope } from './ThreeGraph'
-import { PanelHeader } from './ui'
+import { Drawing, PanelHeader } from './ui'
 
 const ThreeGraph = lazy(() => import('./ThreeGraph'))
 const ROW = 52
 const LIMIT = 7
+const SCOPES: { id: MapScope; label: string }[] = [{ id: 'near', label: 'Nearby' }, { id: 'folders', label: 'Folders' }, { id: 'all', label: 'All files' }]
 
 type MapProps = { repo: RepoModel; selected: RepoFile; onSelect: (path: string) => void }
+
+function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { id: T; label: string; disabled?: boolean }[]; onChange: (id: T) => void }) {
+  // layoutDependency keeps the thumb still when something else on the page pushes it around.
+  return <div className="segmented" role="group" aria-label={label}>{options.map((item) => <button key={item.id} aria-pressed={value === item.id} disabled={item.disabled} onClick={() => onChange(item.id)}>{value === item.id && <motion.i className="segmented-thumb" layoutId={label} layoutDependency={value} transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }} />}<span>{item.label}</span></button>)}</div>
+}
 
 /** Falls back to 2D if the 3D chunk fails to download or the scene throws. */
 class GraphBoundary extends Component<{ onError: () => void; children: ReactNode }, { failed: boolean }> {
@@ -26,10 +33,10 @@ export function DependencyMap({ repo, selected, onSelect, onShowModule, onShowSo
   const shown = unavailable ? '2d' : mode
   const usedBy = repo.edges.filter((edge) => edge.to === selected.path).length
   return <section className="panel map-panel" aria-label="Dependency map">
-    <PanelHeader title="Dependency map" action={<div className="map-switches">{shown === '3d' && <div className="segmented" role="group" aria-label="Map scope">{([['near', 'Nearby'], ['folders', 'Folders'], ['all', 'All files']] as const).map(([id, label]) => <button key={id} aria-pressed={scope === id} onClick={() => setScope(id)}>{label}</button>)}</div>}<div className="segmented" role="group" aria-label="Map style">{(['2d', '3d'] as const).map((item) => <button key={item} aria-pressed={shown === item} disabled={item === '3d' && unavailable} onClick={() => setMode(item)}>{item.toUpperCase()}</button>)}</div></div>} />
+    <PanelHeader title="Dependency map" action={<div className="map-switches">{shown === '3d' && <Segmented label="Map scope" value={scope} options={SCOPES} onChange={setScope} />}<Segmented label="Map style" value={shown} options={[{ id: '2d', label: '2D' }, { id: '3d', label: '3D', disabled: unavailable }]} onChange={setMode} /></div>} />
     {unavailable && <p className="map-note" role="status">3D needs WebGL, which isn’t available in this browser. Showing the 2D map.</p>}
     {shown === '3d'
-      ? <GraphBoundary onError={() => setUnavailable(true)}><Suspense fallback={<div className="map-stage map-loading"><span className="spinner" />Loading 3D map</div>}><ThreeGraph repo={repo} selected={selected} onSelect={onSelect} scope={scope} onUnavailable={() => setUnavailable(true)} /></Suspense></GraphBoundary>
+      ? <GraphBoundary onError={() => setUnavailable(true)}><Suspense fallback={<div className="map-stage map-loading"><Drawing />Loading 3D map</div>}><ThreeGraph repo={repo} selected={selected} onSelect={onSelect} scope={scope} onUnavailable={() => setUnavailable(true)} /></Suspense></GraphBoundary>
       : <FlatGraph repo={repo} selected={selected} onSelect={onSelect} onShowModule={onShowModule} />}
     <div className="map-footer"><div className="map-selection"><code>{selected.path}</code><span><i className="key key-in" />Used by {plural(usedBy, 'file')}</span><span><i className="key key-out" />Imports {plural(selected.dependencies.length, 'file')}</span></div><button className="button" onClick={onShowSource}>View source</button></div>
   </section>
@@ -48,7 +55,7 @@ function FlatGraph({ repo, selected, onSelect, onShowModule }: MapProps & { onSh
       {!paths.length && <p className="flat-none">{side === 'in' ? 'No local file imports this.' : 'No local imports.'}</p>}</div>
   </div>
   // Rows have a fixed height, so the connector geometry needs no DOM measurement.
-  const links = (count: number, side: 'in' | 'out') => { const height = Math.max(count, 1) * ROW; return <svg className={`flat-links flat-links-${side}`} style={{ height }} viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" aria-hidden="true">{Array.from({ length: count }, (_, index) => { const y = index * ROW + ROW / 2; const mid = height / 2; return <path key={index} vectorEffect="non-scaling-stroke" d={side === 'in' ? `M0 ${y}C50 ${y} 50 ${mid} 100 ${mid}` : `M0 ${mid}C50 ${mid} 50 ${y} 100 ${y}`} /> })}</svg> }
+  const links = (count: number, side: 'in' | 'out') => { const height = Math.max(count, 1) * ROW; return <svg key={selected.path} className={`flat-links flat-links-${side}`} style={{ height }} viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" aria-hidden="true">{Array.from({ length: count }, (_, index) => { const y = index * ROW + ROW / 2; const mid = height / 2; return <path key={index} vectorEffect="non-scaling-stroke" d={side === 'in' ? `M0 ${y}C50 ${y} 50 ${mid} 100 ${mid}` : `M0 ${mid}C50 ${mid} 50 ${y} 100 ${y}`} /> })}</svg> }
   return <div className="map-stage flat-graph">
     {column(left, 'in')}{links(rows(left.length), 'in')}<ArrowDown className="flat-arrow" size={16} aria-hidden="true" />
     <div className="flat-column flat-center"><h3>Selected</h3><div className="flat-nodes"><div className="flat-node flat-selected" title={selected.path}><strong>{fileName(selected.path)}</strong><small>{folderName(selected.path)}</small></div></div></div>

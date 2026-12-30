@@ -9,10 +9,18 @@ import { UNRELATED, type GraphNode, type Neighbourhood } from '../graph'
 const COLORS = { selected: 0xb8005c, in: 0x99490a, out: 0x00639c, idle: 0x9fb0b8, idleDense: 0xd3dde1, plate: 0x14232b, unrelated: 0x6f838d }
 const FOV = 32
 const CURVE_STEPS = 18
-const TWEEN_MS = 420
+const TWEEN_MS = 700
+// Opening a map: it unfolds from the selected file while the camera swings round.
+const OPEN_MS = 1500
+const REOPEN_MS = 850
+const OPEN_SWING = 0.7
+const DRIFT = { angle: 0.17, period: 15000 }
+// The full opening plays once per visit; after that it would only be in the way.
+let openedBefore = false
+const PLATE_OPACITY = { fill: 0.03, line: 0.28 }
 const HOME = { azimuth: -0.4, polar: 1.27 }
 
-type Placed = GraphNode & { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>; from: THREE.Vector3; to: THREE.Vector3; radius: number }
+type Placed = GraphNode & { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>; from: THREE.Vector3; to: THREE.Vector3; radius: number; fromScale: number }
 export type GraphScene = ReturnType<typeof createGraphScene>
 
 const hopColor = (hop: number) => hop === UNRELATED ? COLORS.unrelated : hop === 0 ? COLORS.selected : hop < 0 ? COLORS.in : COLORS.out
@@ -51,8 +59,8 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   const cone = new THREE.ConeGeometry(0.085, 0.24, 14)
   const coneMaterial = new THREE.MeshBasicMaterial()
   const lineMaterial = new LineMaterial({ linewidth: 2, vertexColors: true, transparent: true, opacity: 0.95 })
-  const plateFill = new THREE.MeshBasicMaterial({ color: COLORS.plate, transparent: true, opacity: 0.03, side: THREE.DoubleSide, depthWrite: false })
-  const plateLine = new THREE.LineBasicMaterial({ color: COLORS.plate, transparent: true, opacity: 0.28 })
+  const plateFill = new THREE.MeshBasicMaterial({ color: COLORS.plate, transparent: true, opacity: PLATE_OPACITY.fill, side: THREE.DoubleSide, depthWrite: false })
+  const plateLine = new THREE.LineBasicMaterial({ color: COLORS.plate, transparent: true, opacity: PLATE_OPACITY.line })
   const plates = new THREE.Group()
   scene.add(plates)
 
@@ -69,6 +77,17 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   let size = { width: 0, height: 0 }
   let tweenStart = 0
   let tweening = false
+  let opening = false
+  let swing = 0
+  let shownScope: string | undefined
+  let freshEdges = new Set<number>()
+  let drift = false
+  let held = false
+  let driftSpeed = 0
+  let spin = 0
+  let driftPhase = 0
+  let lastFrame = 0
+  const lastSpot = new Map<string, number>()
   let distance = { from: 14, to: 14 }
   let frame = 0
   let onScreen = true
@@ -153,6 +172,12 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
     return size.height / 2 / (Math.tan(THREE.MathUtils.degToRad(FOV / 2)) * scale) / zoom + 0.8
   }
 
+  const easeOut = (value: number, power = 4) => 1 - Math.pow(1 - THREE.MathUtils.clamp(value, 0, 1), power)
+  function turn(angle: number) {
+    const spherical = new THREE.Spherical().setFromVector3(camera.position)
+    spherical.theta = THREE.MathUtils.clamp(spherical.theta + angle, controls.minAzimuthAngle, controls.maxAzimuthAngle)
+    camera.position.setFromSpherical(spherical)
+  }
   function setDistance(value: number) { camera.position.setLength(value) }
 
   function buildEdges() {
@@ -188,7 +213,8 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   const curve = new THREE.CubicBezierCurve3()
   const point = new THREE.Vector3(), tangent = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0)
   const matrix = new THREE.Matrix4(), rotation = new THREE.Quaternion(), unit = new THREE.Vector3(1, 1, 1)
-  function moveEdges() {
+  /** `grown` is how much of each new edge has been drawn, from 0 to 1. */
+  function moveEdges(grown = 1) {
     if (!lines || !cones) return
     const positions = (lines.geometry.attributes.instanceStart as THREE.InterleavedBufferAttribute).data
     graph.edges.forEach((edge, index) => {
@@ -197,21 +223,23 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
       curve.v0.copy(start.mesh.position); curve.v3.copy(end.mesh.position)
       curve.v1.copy(curve.v0); curve.v2.copy(curve.v3)
       if (portrait) { curve.v1.y -= reach; curve.v2.y += reach } else { curve.v1.x += reach; curve.v2.x -= reach }
+      const reached = freshEdges.has(index) ? Math.max(grown, 0.001) : 1
       for (let step = 0; step < CURVE_STEPS; step++) {
-        curve.getPoint(step / CURVE_STEPS, point).toArray(positions.array, (index * CURVE_STEPS + step) * 6)
-        curve.getPoint((step + 1) / CURVE_STEPS, point).toArray(positions.array, (index * CURVE_STEPS + step) * 6 + 3)
+        curve.getPoint(step / CURVE_STEPS * reached, point).toArray(positions.array, (index * CURVE_STEPS + step) * 6)
+        curve.getPoint((step + 1) / CURVE_STEPS * reached, point).toArray(positions.array, (index * CURVE_STEPS + step) * 6 + 3)
       }
-      curve.getTangent(1, tangent)
+      curve.getTangent(reached, tangent)
       rotation.setFromUnitVectors(up, tangent)
-      point.copy(curve.v3).addScaledVector(tangent, -(end.radius + 0.13))
-      cones!.setMatrixAt(index, matrix.compose(point, rotation, unit))
+      curve.getPoint(reached, point).addScaledVector(tangent, -(end.radius + 0.13) * reached)
+      cones!.setMatrixAt(index, matrix.compose(point, rotation, unit.setScalar(Math.min(1, reached * 4))))
     })
     positions.needsUpdate = true
     cones.instanceMatrix.needsUpdate = true
   }
 
   const projected = new THREE.Vector3()
-  function placeLabels() {
+  /** Whole pixels keep still text sharp; fractions keep moving text smooth. */
+  function placeLabels(settled: boolean) {
     type Box = { left: number; top: number; right: number; bottom: number }
     const pixelsPerUnit = size.height / 2 / (Math.tan(THREE.MathUtils.degToRad(FOV / 2)) * camera.position.length())
     const toScreen = (position: THREE.Vector3) => { projected.copy(position).project(camera); return { x: (projected.x * 0.5 + 0.5) * size.width, y: (-projected.y * 0.5 + 0.5) * size.height } }
@@ -226,10 +254,12 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
       const boxes = spots.map(([left, top]) => ({ left, top, right: left + width, bottom: top + height }))
       const linked = own && own.hop !== UNRELATED
       // Names of linked files may cover unrelated dots, and the selected file is always named.
-      const box = boxes.find((candidate) => candidate.left >= 2 && candidate.right <= size.width - 2 && !taken.some((other) => overlaps(candidate, other)) && !dots.some((dot) => dot.node.path !== own?.path && !(linked && dot.node.hop === UNRELATED) && overlaps(candidate, dot.box))) ?? (own?.hop === 0 ? boxes[0] : undefined)
+      // Try the spot used last time first, so names don't hop about while the map turns.
+      const last = tweening ? 0 : lastSpot.get(key) ?? 0
+      const box = [boxes[last], ...boxes].find((candidate) => candidate && candidate.left >= 2 && candidate.right <= size.width - 2 && !taken.some((other) => overlaps(candidate, other)) && !dots.some((dot) => dot.node.path !== own?.path && !(linked && dot.node.hop === UNRELATED) && overlaps(candidate, dot.box))) ?? (own?.hop === 0 ? boxes[0] : undefined)
       // With no free spot the label is dropped. Its node stays, and hovering it moves the label to the front.
       element.style.visibility = box ? 'visible' : 'hidden'
-      if (box) { element.style.transform = `translate(${Math.round(box.left)}px, ${Math.round(box.top)}px)`; taken.push(box) }
+      if (box) { element.style.transform = `translate(${settled ? Math.round(box.left) : box.left.toFixed(2)}px, ${settled ? Math.round(box.top) : box.top.toFixed(2)}px)`; taken.push(box); lastSpot.set(key, boxes.indexOf(box)) }
     }
     dots.sort((a, b) => Number(b.node.path === hovered) - Number(a.node.path === hovered) || Math.abs(a.node.hop) - Math.abs(b.node.hop) || b.node.mesh.position.z - a.node.mesh.position.z)
     // Unrelated files are only named while there is room and time; hovering names any of them.
@@ -249,30 +279,64 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   function draw(now: number) {
     frame = 0
     if (tweening) {
-      const progress = Math.min(1, (now - tweenStart) / TWEEN_MS)
-      const eased = 1 - Math.pow(1 - Math.max(0, progress), 3)
-      nodes.forEach((node) => node.mesh.position.lerpVectors(node.from, node.to, eased))
+      const progress = Math.min(1, (now - tweenStart) / (opening ? (openedBefore ? REOPEN_MS : OPEN_MS) : TWEEN_MS))
+      const eased = easeOut(progress)
+      nodes.forEach((node) => {
+        // Files further from the selected one leave a little later.
+        const wait = opening ? Math.min(Math.abs(node.hop), 3) * 0.08 : 0
+        const own = easeOut((progress - wait) / (1 - wait))
+        node.mesh.position.lerpVectors(node.from, node.to, own)
+        node.mesh.scale.setScalar(THREE.MathUtils.lerp(node.fromScale, node.radius, own))
+      })
       setDistance(THREE.MathUtils.lerp(distance.from, distance.to, eased))
-      moveEdges()
+      if (opening) {
+        const left = OPEN_SWING * (1 - eased)
+        turn(swing - left); swing = left
+        plateFill.opacity = PLATE_OPACITY.fill * eased; plateLine.opacity = PLATE_OPACITY.line * eased
+        if (progress > 0.4) host.removeAttribute('data-opening')
+      }
+      moveEdges(easeOut(opening ? (progress - 0.15) / 0.85 : progress, 3))
       tweening = progress < 1
+      if (!tweening) finishOpening()
     }
+    const elapsed = Math.min(50, now - lastFrame)
+    lastFrame = now
+    // Ease in and out of the drift rather than stopping dead under the pointer.
+    driftSpeed += ((drift && !held && !tweening ? 1 : 0) - driftSpeed) * Math.min(1, elapsed / 260)
+    if (driftSpeed < 0.004 && (held || !drift)) driftSpeed = 0
+    if (driftSpeed) {
+      const before = Math.sin(driftPhase)
+      driftPhase += (elapsed / DRIFT.period) * Math.PI * 2 * driftSpeed
+      turn(DRIFT.angle * (Math.sin(driftPhase) - before))
+    }
+    if (spin) { const part = Math.abs(spin) < 0.002 ? spin : spin * Math.min(1, elapsed / 110); turn(part); spin -= part }
+    const drifting = driftSpeed > 0 || (drift && !held) || spin !== 0
     const moving = controls.update()
     renderer.render(scene, camera)
-    placeLabels()
-    if (tweening || moving) invalidate()
+    placeLabels(!tweening && !moving && !drifting)
+    if (tweening || moving || drifting) invalidate()
+  }
+
+  function finishOpening() {
+    if (opening) openedBefore = true
+    opening = false; swing = 0
+    plateFill.opacity = PLATE_OPACITY.fill; plateLine.opacity = PLATE_OPACITY.line
+    host.removeAttribute('data-opening')
   }
 
   function startTween(animate: boolean) {
     distance = { from: camera.position.length(), to: fitDistance() }
     if (animate && !options.reduceMotion) { tweenStart = performance.now(); tweening = true }
-    else { tweening = false; nodes.forEach((node) => node.mesh.position.copy(node.to)); setDistance(distance.to); moveEdges() }
+    else { tweening = false; finishOpening(); nodes.forEach((node) => { node.mesh.position.copy(node.to); node.mesh.scale.setScalar(node.radius) }); setDistance(distance.to); moveEdges() }
     invalidate()
   }
 
   function measure() { sizes = new Map([...labels].map(([key, element]) => [key, [element.offsetWidth, element.offsetHeight]])) }
 
-  function setGraph(next: Neighbourhood) {
-    const first = nodes.size === 0
+  function setGraph(next: Neighbourhood, scope: string) {
+    const edgeKey = (edge: { from: string; to: string }) => `${edge.from}\n${edge.to}`
+    const known = new Set(shownScope === scope ? graph.edges.map(edgeKey) : [])
+    freshEdges = new Set(next.edges.flatMap((edge, index) => known.has(edgeKey(edge)) ? [] : [index]))
     const previous = nodes
     graph = next
     hovered = null
@@ -283,17 +347,22 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
       const old = previous.get(node.path)
       const mesh = old?.mesh ?? new THREE.Mesh(sphere, new THREE.MeshBasicMaterial())
       const radius = node.folder ? Math.min(portrait ? 0.26 : 0.34, 0.12 + Math.sqrt(node.folder.files.length) * 0.02) : node.hop === 0 ? 0.25 : Math.abs(node.hop) === 1 ? 0.16 : node.hop === UNRELATED ? 0.09 : 0.11
-      if (!old) { mesh.position.copy(origin); scene.add(mesh) }
-      mesh.scale.setScalar(radius)
+      if (!old) { mesh.position.copy(origin); mesh.scale.setScalar(0.001); scene.add(mesh) }
       mesh.material.color.set(hopColor(node.hop))
       mesh.userData.path = node.path
-      nodes.set(node.path, { ...node, mesh, radius, from: mesh.position.clone(), to: spots.get(node.path)! })
+      nodes.set(node.path, { ...node, mesh, radius, fromScale: mesh.scale.x, from: mesh.position.clone(), to: spots.get(node.path)! })
       previous.delete(node.path)
     }
     previous.forEach((node) => { scene.remove(node.mesh); node.mesh.material.dispose() })
     measure()
     buildEdges()
-    startTween(!first)
+    lastSpot.clear()
+    if (shownScope !== scope && !options.reduceMotion) {
+      if (!opening) { opening = true; swing = 0; turn(-OPEN_SWING); swing = OPEN_SWING }
+      host.setAttribute('data-opening', '')
+    }
+    shownScope = scope
+    startTween(true)
   }
 
   function setHover(path: string | null) {
@@ -318,6 +387,15 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
     portrait = width < 560
     if (nodes.size) { if (wasPortrait !== portrait) { const spots = layout(); nodes.forEach((node) => node.to.copy(spots.get(node.path)!)) } measure(); startTween(false) }
   }
+
+  // The map waits while it is being used, so nothing moves away from the pointer.
+  const stage = host.parentElement!
+  const hold = () => { held = true }
+  const release = () => { held = stage.matches(':hover') || Boolean(stage.querySelector(':focus-visible')); invalidate() }
+  stage.addEventListener('pointerenter', hold)
+  stage.addEventListener('pointerleave', release)
+  stage.addEventListener('focusin', hold)
+  stage.addEventListener('focusout', release)
 
   const raycaster = new THREE.Raycaster()
   const pointer = new THREE.Vector2()
@@ -351,17 +429,19 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
 
   return {
     setGraph, setHover,
+    setDrift(next: boolean) { drift = next; invalidate() },
     zoomBy(factor: number) { zoom = THREE.MathUtils.clamp(zoom * factor, 0.6, 2.4); startTween(true) },
     rotateBy(angle: number) {
-      const spherical = new THREE.Spherical().setFromVector3(camera.position)
-      spherical.theta = THREE.MathUtils.clamp(spherical.theta + angle, controls.minAzimuthAngle, controls.maxAzimuthAngle)
-      camera.position.setFromSpherical(spherical)
-      controls.update(); invalidate()
+      if (options.reduceMotion) { turn(angle); controls.update(); invalidate(); return }
+      spin += angle
+      invalidate()
     },
     reset() { zoom = 1; goHome(); startTween(true) },
     dispose() {
       disposed = true
       cancelAnimationFrame(frame)
+      stage.removeEventListener('pointerenter', hold); stage.removeEventListener('pointerleave', release)
+      stage.removeEventListener('focusin', hold); stage.removeEventListener('focusout', release)
       resizeObserver.disconnect(); intersection.disconnect()
       document.removeEventListener('visibilitychange', invalidate)
       canvas.removeEventListener('webglcontextlost', onLost)

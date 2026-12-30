@@ -41,8 +41,8 @@ export default function SearchDialog({ files, onOpen, onClose }: { files: RepoFi
     }
   }
 
-  return <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-    <motion.section ref={dialogRef} className="search-modal" role="dialog" aria-modal="true" aria-label="Search repository" onKeyDown={onKeyDown} initial={{ y: -8 }} animate={{ y: 0 }} exit={{ y: -4 }} transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}>
+  return <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+    <motion.section ref={dialogRef} className="search-modal" role="dialog" aria-modal="true" aria-label="Search repository" onKeyDown={onKeyDown} initial={{ y: -20, clipPath: 'inset(0 0 85% 0)' }} animate={{ y: 0, clipPath: 'inset(0 0 0% 0)' }} exit={{ y: -8, transition: { duration: 0.15 } }} transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}>
       <div className="search-field"><Search size={18} aria-hidden="true" /><input autoFocus role="combobox" aria-expanded="true" aria-controls="search-results" aria-activedescendant={results.items[active] ? `search-option-${active}` : undefined} aria-label="Search files and exported symbols" placeholder="Search files and exported symbols" value={query} onChange={(event) => { setQuery(event.target.value); setActive(0) }} /><button className="icon-button" onClick={onClose} aria-label="Close search"><X size={18} /></button></div>
       <div className="search-results" id="search-results" role="listbox" aria-label="Matching files" ref={listRef}>
         {results.items.map(({ file, symbol }, index) => {
