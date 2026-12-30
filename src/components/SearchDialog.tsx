@@ -1,0 +1,46 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { motion } from 'motion/react'
+import { Search, X } from 'lucide-react'
+import type { RepoFile } from '../analyzer'
+import { FileIcon, FileLabel } from './ui'
+
+export default function SearchDialog({ files, onOpen, onClose }: { files: RepoFile[]; onOpen: (path: string) => void; onClose: () => void }) {
+  const [query, setQuery] = useState('')
+  const [active, setActive] = useState(0)
+  const dialogRef = useRef<HTMLElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const needle = query.trim().toLowerCase()
+  const results = useMemo(() => {
+    const all = needle ? files.filter((file) => file.path.toLowerCase().includes(needle) || file.role.toLowerCase().includes(needle) || file.symbols.some((symbol) => symbol.name.toLowerCase().includes(needle))) : files
+    return { total: all.length, items: all.slice(0, needle ? 12 : 8) }
+  }, [files, needle])
+
+  useEffect(() => { listRef.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' }) }, [active])
+
+  function onKeyDown(event: React.KeyboardEvent) {
+    const count = results.items.length
+    if (event.key === 'Escape') { event.preventDefault(); onClose() }
+    else if (event.key === 'ArrowDown' && count) { event.preventDefault(); setActive((active + 1) % count) }
+    else if (event.key === 'ArrowUp' && count) { event.preventDefault(); setActive((active - 1 + count) % count) }
+    else if (event.key === 'Enter' && results.items[active] && (event.target as HTMLElement).tagName === 'INPUT') { event.preventDefault(); onOpen(results.items[active].path) }
+    else if (event.key === 'Tab') {
+      const stops = [...(dialogRef.current?.querySelectorAll<HTMLElement>('input, button:not([tabindex="-1"])') ?? [])]
+      const edge = event.shiftKey ? stops[0] : stops[stops.length - 1]
+      if (document.activeElement === edge) { event.preventDefault(); (event.shiftKey ? stops[stops.length - 1] : stops[0]).focus() }
+    }
+  }
+
+  return <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+    <motion.section ref={dialogRef} className="search-modal" role="dialog" aria-modal="true" aria-label="Search repository" onKeyDown={onKeyDown} initial={{ y: -8 }} animate={{ y: 0 }} exit={{ y: -4 }} transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}>
+      <div className="search-field"><Search size={18} aria-hidden="true" /><input autoFocus role="combobox" aria-expanded="true" aria-controls="search-results" aria-activedescendant={results.items[active] ? `search-option-${active}` : undefined} aria-label="Search files and exported symbols" placeholder="Search files and exported symbols" value={query} onChange={(event) => { setQuery(event.target.value); setActive(0) }} /><button className="icon-button" onClick={onClose} aria-label="Close search"><X size={18} /></button></div>
+      <div className="search-results" id="search-results" role="listbox" aria-label="Matching files" ref={listRef}>
+        {results.items.map((file, index) => {
+          const symbol = needle ? file.symbols.find((item) => item.name.toLowerCase().includes(needle)) : undefined
+          return <button className="row" role="option" tabIndex={-1} id={`search-option-${index}`} aria-selected={index === active} key={file.path} onPointerMove={() => { if (index !== active) setActive(index) }} onClick={() => onOpen(file.path)}><FileIcon path={file.path} /><FileLabel path={file.path} /><span className="row-meta">{symbol ? `exports ${symbol.name}` : file.role}</span></button>
+        })}
+        {!results.items.length && <p className="search-empty">Nothing matches “{query.trim()}”. Try part of a file name, folder, or exported symbol.</p>}
+      </div>
+      <div className="search-hint"><span role="status">{results.total > results.items.length ? `Showing ${results.items.length} of ${results.total} files` : `${results.total} ${results.total === 1 ? 'file' : 'files'}`}</span><span className="search-keys"><kbd>↑</kbd><kbd>↓</kbd> move <kbd>Enter</kbd> open <kbd>Esc</kbd> close</span></div>
+    </motion.section>
+  </motion.div>
+}
