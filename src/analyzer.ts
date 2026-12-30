@@ -16,27 +16,38 @@ export type RepoModel = {
   files: RepoFile[]
   routes: RepoRoute[]
   scripts: { name: string; command: string }[]
-  edges: { from: string; to: string }[]
+  /** `typeOnly` links disappear when TypeScript compiles, so they cannot cause load-order problems. */
+  edges: { from: string; to: string; typeOnly?: boolean }[]
   entrypoints: string[]
   tests: string[]
+  /** Files that a package manifest, a config file, or a framework loads by path rather than by import. */
+  loaded: string[]
   analyzedAt: string
   source: 'demo' | 'local'
 }
 
-type Manifest = { name?: unknown; scripts?: Record<string, unknown>; dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
+type Manifest = { name?: unknown; main?: unknown; module?: unknown; source?: unknown; bin?: unknown; imports?: unknown; exports?: unknown; scripts?: Record<string, unknown>; dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
 type Config = { extends?: unknown; compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> } }
-type AliasScope = { dir: string; base?: string; paths: { prefix: string; suffix: string; exact: boolean; targets: string[] }[] }
+/** `certain` aliases can only mean a project file, so one that matches nothing is a broken import. */
+type Alias = { prefix: string; suffix: string; exact: boolean; targets: string[]; certain: boolean }
+type AliasScope = { dir: string; base?: string; paths: Alias[] }
+type FoundImport = { specifier: string; typeOnly?: boolean; style?: boolean; optional?: boolean }
 type Resolution = { file?: string; local: boolean }
 
 const CODE = /\.([cm]?[jt]s|[jt]sx)$/i
-const SUPPORTED = /\.([cm]?[jt]s|[jt]sx|css|scss|json|md)$/i
-const IGNORED = /(^|\/)(node_modules|\.git|dist|build|coverage|\.next|vendor|\.turbo|__MACOSX)(\/|$)/
+const COMPONENT = /\.(vue|svelte|astro)$/i
+const EMBEDDED = /\.(vue|svelte|astro|mdx|html)$/i
+const STYLE = /\.(css|scss|sass|less)$/i
+const SUPPORTED = /\.([cm]?[jt]s|[jt]sx|css|scss|sass|less|json|mdx?|vue|svelte|astro|html)$/i
+const GENERATED = /(^|\/)(package-lock|npm-shrinkwrap)\.json$|\.min\.(js|css)$/i
+const IGNORED = /(^|\/)(node_modules|\.git|dist|build|coverage|\.next|\.nuxt|\.output|\.svelte-kit|\.astro|\.angular|\.vercel|\.netlify|\.cache|\.yarn|bower_components|storybook-static|vendor|\.turbo|__MACOSX)(\/|$)/
 const TEST = /\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(__tests__|tests?)\/.*\.[cm]?[jt]sx?$/i
-const EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mts', '.cts', '.mjs', '.cjs', '.json', '.css', '.scss', '.md']
+const EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mts', '.cts', '.mjs', '.cjs', '.json', '.vue', '.svelte', '.astro', '.css', '.scss', '.sass', '.less', '.mdx', '.md']
 const MAX_CHARS = 600_000
 
-export const isCode = (path: string) => CODE.test(path)
-export const isMappable = (path: string) => SUPPORTED.test(path) && !IGNORED.test(path)
+export const isCode = (path: string) => CODE.test(path) || COMPONENT.test(path)
+export const isIgnored = (path: string) => IGNORED.test(path)
+export const isMappable = (path: string) => SUPPORTED.test(path) && !IGNORED.test(path) && !GENERATED.test(path)
 /** The manifest closest to the project root, so a monorepo reports its own name and scripts. */
 export const rootManifest = <T extends { path: string }>(files: T[]) => files.filter((file) => /(^|\/)package\.json$/i.test(file.path)).sort((a, b) => a.path.split('/').length - b.path.split('/').length)[0]
 
@@ -48,37 +59,48 @@ export function analyzeRepository(input: { path: string; content: string }[], na
   const manifests = sources.filter((file) => /(^|\/)package\.json$/i.test(file.path)).map((file) => ({ dir: folderOf(file.path), data: parseJson<Manifest>(file.content) ?? {} }))
   const root = rootManifest(sources)
   const rootData = (root && parseJson<Manifest>(root.content)) ?? {}
-  const usesNext = manifests.some(({ data }) => data.dependencies?.next ?? data.devDependencies?.next)
+  const uses = (name: string) => manifests.some(({ data }) => data.dependencies?.[name] ?? data.devDependencies?.[name])
+  const frameworks = { next: uses('next'), nuxt: uses('nuxt'), astro: uses('astro'), svelteKit: uses('@sveltejs/kit') }
   const resolve = createResolver(sources, manifests)
 
   const routes: RepoRoute[] = []
+  const pageScripts = new Set<string>()
+  const links = new Map<string, Map<string, boolean>>()
+  const allPaths = sources.map((file) => file.path)
   const files: RepoFile[] = sources.map(({ path, content }) => {
-    const scripted = isCode(path)
-    const code = scripted ? maskSource(content) : ''
-    const imports = scripted ? codeImports(code) : /\.s?css$/i.test(path) ? styleImports(content) : []
-    const resolved = imports.map((specifier) => ({ specifier, ...resolve(path, specifier) }))
-    if (scripted) {
-      const route = nextRoute(path, usesNext)
-      if (route) routes.push(route)
-      if (!TEST.test(path)) routes.push(...reactRouterRoutes(path, code, (specifier) => resolve(path, specifier).file))
-    }
+    const scripted = CODE.test(path) || EMBEDDED.test(path)
+    const code = scripted ? maskSource(embeddedScript(path, content)) : ''
+    const found: FoundImport[] = [...(scripted ? codeImports(code) : []), ...(STYLE.test(path) ? styleImports(content) : []), ...(EMBEDDED.test(path) ? markupImports(path, content) : [])]
+    const resolved = found.map((item) => ({ ...item, ...resolve(path, item.specifier, item.style) }))
+    const route = fileRoute(path, frameworks)
+    if (route) routes.push(route)
+    if (scripted && !TEST.test(path)) routes.push(...routerRoutes(path, code, (specifier) => resolve(path, specifier).file), ...serverRoutes(path, code))
+    const targets = new Map<string, boolean>()
+    const link = (target: string | undefined, typeOnly = false) => { if (target && target !== path) targets.set(target, typeOnly && (targets.get(target) ?? true)) }
+    for (const item of resolved) { link(item.file, item.typeOnly); if (item.file && /\.html$/i.test(path) && isCode(item.file)) pageScripts.add(item.file) }
+    if (scripted) for (const pattern of globImports(path, code)) for (const target of allPaths) if (pattern.test(target)) link(target)
+    links.set(path, targets)
+    const imports = [...new Set(found.map((item) => item.specifier))]
     return {
       path, content, imports, lines: content.split(/\r?\n/).length,
-      dependencies: [...new Set(resolved.flatMap(({ file }) => file && file !== path ? [file] : []))],
-      unresolved: resolved.filter(({ file, local }) => local && !file).map(({ specifier }) => specifier),
-      symbols: scripted ? codeExports(code) : [],
+      dependencies: [...targets.keys()],
+      unresolved: [...new Set(resolved.filter(({ file, local, optional }) => local && !file && !optional).map(({ specifier }) => specifier))],
+      symbols: scripted && !/\.html$/i.test(path) ? codeExports(code) : [],
       role: inferRole(path),
     }
   })
 
-  const uniqueRoutes = [...new Map(routes.map((route) => [`${route.path}|${route.file}`, route])).values()].sort((a, b) => a.path.localeCompare(b.path))
+  const uniqueRoutes = [...new Map(routes.map((route) => [`${route.path}|${route.file}|${route.kind}`, route])).values()].sort((a, b) => a.path.localeCompare(b.path))
+  const { listed, started } = manifestFiles(sources, manifests)
+  const starts = new Set([...pageScripts, ...started])
   return {
     name: name || (typeof rootData.name === 'string' && rootData.name) || 'Local repository',
     files, routes: uniqueRoutes,
     scripts: Object.entries(rootData.scripts ?? {}).flatMap(([script, command]) => typeof command === 'string' ? [{ name: script, command }] : []),
-    edges: files.flatMap((file) => file.dependencies.map((dependency) => ({ from: file.path, to: dependency }))),
-    entrypoints: files.filter((file) => isEntrypoint(file.path)).map((file) => file.path).slice(0, 12),
+    edges: files.flatMap((file) => [...links.get(file.path)!].map(([to, typeOnly]) => typeOnly ? { from: file.path, to, typeOnly } : { from: file.path, to })),
+    entrypoints: files.filter((file) => isEntrypoint(file.path, frameworks.nuxt) || starts.has(file.path)).map((file) => file.path).slice(0, 12),
     tests: files.filter((file) => TEST.test(file.path)).map((file) => file.path),
+    loaded: allPaths.filter((path) => listed.has(path) || starts.has(path) || isFrameworkFile(path, frameworks)),
     analyzedAt: new Date().toISOString(), source,
   }
 }
@@ -162,18 +184,112 @@ export function maskSource(source: string) {
   return output.join('')
 }
 
-function codeImports(code: string) {
-  const patterns = [
-    /\b(?:import|export)\b[\w$\s,*]*(?:\{[^{}]*\}[\w$\s,*]*)?\bfrom\s*["']([^"'\s]+)["']/g,
-    /\bimport\s*["']([^"'\s]+)["']/g,
-    /\b(?:import|require)\s*\(\s*["']([^"'\s]+)["']/g,
-  ]
-  return [...new Set(patterns.flatMap((pattern) => [...code.matchAll(pattern)].map((match) => match[1])))]
+/** Blanks everything outside the script blocks of a component, page, or MDX file. Offsets still match the file. */
+function embeddedScript(path: string, content: string) {
+  if (CODE.test(path)) return content
+  const kept: [number, number][] = []
+  if (/\.mdx$/i.test(path)) {
+    // MDX imports start a line. Indented or fenced ones are examples.
+    let at = 0, fenced = false, open = false
+    for (const line of content.split('\n')) {
+      if (/^\s*(```|~~~)/.test(line)) fenced = !fenced
+      open = !fenced && (open ? line.trim() !== '' : /^(import|export)\s/.test(line))
+      if (open) kept.push([at, at + line.length])
+      at += line.length + 1
+    }
+  } else {
+    const frontmatter = /\.astro$/i.test(path) ? /^\s*---[^\n]*\n/.exec(content) : null
+    if (frontmatter) { const end = content.indexOf('\n---', frontmatter[0].length - 1); if (end > 0) kept.push([frontmatter[0].length, Math.max(end, frontmatter[0].length)]) }
+    for (const block of markupBlocks(withoutMarkupComments(content), 'script')) if (!/\btype\s*=\s*["']?(application\/(ld\+)?json|importmap|text\/(template|x-))/i.test(block.attributes)) kept.push([block.start, block.end])
+  }
+  const blank = (from: number, to: number) => content.slice(from, to).replace(/[^\n]/g, ' ')
+  let output = '', cursor = 0
+  for (const [start, end] of kept.sort((a, b) => a[0] - b[0])) { if (start < cursor) continue; output += blank(cursor, start) + content.slice(start, end); cursor = end }
+  return output + blank(cursor, content.length)
 }
 
-function styleImports(content: string) {
+function withoutMarkupComments(content: string) {
+  let output = '', cursor = 0
+  for (let start = content.indexOf('<!--'); start >= 0; start = content.indexOf('<!--', cursor)) {
+    const close = content.indexOf('-->', start + 4)
+    if (close < 0) break
+    output += content.slice(cursor, start) + content.slice(start, close + 3).replace(/[^\n]/g, ' ')
+    cursor = close + 3
+  }
+  return output + content.slice(cursor)
+}
+
+function markupBlocks(content: string, tag: 'script' | 'style') {
+  const blocks: { attributes: string; start: number; end: number }[] = []
+  const opening = new RegExp(`<${tag}\\b([^>]{0,2000})>`, 'gi')
+  const closing = new RegExp(`</${tag}`, 'gi')
+  for (let match = opening.exec(content); match; match = opening.exec(content)) {
+    const start = match.index + match[0].length
+    if (match[1].endsWith('/')) { blocks.push({ attributes: match[1], start, end: start }); continue }
+    closing.lastIndex = start
+    const close = closing.exec(content)
+    if (!close) break
+    blocks.push({ attributes: match[1], start, end: close.index })
+    opening.lastIndex = close.index
+  }
+  return blocks
+}
+
+/** Files that markup loads through attributes, and stylesheets imported by component style blocks. */
+function markupImports(path: string, content: string): FoundImport[] {
+  if (/\.mdx$/i.test(path)) return []
+  const markup = withoutMarkupComments(content)
+  const source = (attributes: string) => attributes.match(/(?:^|\s)src\s*=\s*["']([^"'\s{}%<>]+)["']/i)?.[1]
+  const page = /\.html$/i.test(path)
+  const found: FoundImport[] = []
+  // A page may load files that a build step creates, so a missing one is not reported.
+  const add = (specifier: string | undefined, style: boolean) => { if (specifier && !/^([a-z][a-z\d+.-]*:|\/\/)/i.test(specifier)) found.push({ specifier: /^[./@~$]/.test(specifier) ? specifier : `./${specifier}`, style, optional: page }) }
+  for (const block of markupBlocks(markup, 'script')) add(source(block.attributes), false)
+  for (const block of markupBlocks(markup, 'style')) { add(source(block.attributes), true); found.push(...styleImports(markup.slice(block.start, block.end))) }
+  if (page) for (const [tag] of markup.matchAll(/<link\b[^>]{0,2000}>/gi)) if (/\brel\s*=\s*["']?(stylesheet|modulepreload)/i.test(tag)) add(tag.match(/\shref\s*=\s*["']([^"'\s{}%<>]+)["']/i)?.[1], true)
+  return found
+}
+
+function codeImports(code: string): FoundImport[] {
+  const found = new Map<string, FoundImport>()
+  const add = (specifier: string, typeOnly = false, optional = false) => {
+    const item = found.get(specifier)
+    if (!item) found.set(specifier, { specifier, typeOnly, optional })
+    else { item.typeOnly &&= typeOnly; item.optional &&= optional }
+  }
+  for (const match of code.matchAll(/\b(?:import|export)\b([\w$\s,*]*(?:\{[^{}]*\}[\w$\s,*]*)?)\bfrom\s*["']([^"'\s]+)["']/g)) add(match[2], isTypeClause(match[1]))
+  for (const match of code.matchAll(/\bimport\s*["']([^"'\s]+)["']/g)) add(match[1])
+  for (const match of code.matchAll(/\b(?:import|require)\s*\(\s*["']([^"'\s]+)["']/g)) add(match[1])
+  // Workers and assets located by URL may point at folders or files that are not mapped.
+  for (const match of code.matchAll(/\bnew\s+URL\s*\(\s*["']([^"'\s]+\.\w+)["']\s*,\s*import\.meta\.url|\brequire\.resolve\s*\(\s*["']([^"'\s]+)["']/g)) add(match[1] ?? match[2], false, true)
+  return [...found.values()]
+}
+
+/** `import type X`, `export type { X }`, or a list in which every name is marked `type`. */
+function isTypeClause(clause: string) {
+  if (/^\s*type\s+[\w${*]/.test(clause) && !/^\s*type\s+as\b/.test(clause)) return true
+  const names = clause.match(/^\s*\{([^{}]*)\}\s*$/)?.[1].split(',').map((name) => name.trim()).filter(Boolean)
+  return Boolean(names?.length && names.every((name) => /^type\s+[\w$]/.test(name)))
+}
+
+/** Vite's `import.meta.glob('./pages/*.tsx')`, as patterns to test project paths against. */
+function globImports(path: string, code: string) {
+  const patterns: RegExp[] = []
+  for (const match of code.matchAll(/\bimport\.meta\.glob(?:Eager)?\s*(?:<[^()]{0,200}>)?\s*\(\s*(\[[^\]]{0,2000}\]|["'][^"'\n]+["'])/g)) for (const [, glob] of match[1].matchAll(/["']([^"'\s]+)["']/g)) {
+    if (!/^[./]/.test(glob) || (glob.match(/\*/g)?.length ?? 0) > 6) continue
+    const target = joinPath(glob.startsWith('/') ? '' : folderOf(path), glob)
+    if (target === undefined) continue
+    const body = target.split(/(\*\*\/|\*|\{[^{}]*\})/).map((part) => part === '**/' ? '(?:.*/)?' : part === '*' ? '[^/]*' : /^\{.*\}$/.test(part) ? `(?:${part.slice(1, -1).split(',').map(escapeRegExp).join('|')})` : escapeRegExp(part)).join('')
+    patterns.push(new RegExp(`^${body}$`))
+  }
+  return patterns
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+function styleImports(content: string): FoundImport[] {
   const code = content.replace(/\/\*[\s\S]*?\*\//g, '')
-  return [...new Set([...code.matchAll(/@(?:import|use|forward)\s+(?:url\(\s*)?["']?([^"'()\s;]+)/g)].map((match) => match[1]).filter((path) => !/^(https?:|\/\/|sass:)/.test(path)))]
+  return [...new Set([...code.matchAll(/@(?:import|use|forward)\s+(?:\([^)]{0,100}\)\s*)?(?:url\(\s*)?["']?([^"'()\s;]+)/g)].map((match) => match[1]).filter((path) => !/^(https?:|\/\/|sass:)/.test(path)))].map((specifier) => ({ specifier, style: true }))
 }
 
 function codeExports(code: string) {
@@ -199,21 +315,75 @@ function codeExports(code: string) {
 
 function inferRole(path: string) {
   if (TEST.test(path)) return 'Test'
-  if (/\.s?css$/i.test(path)) return 'Styles'
+  if (STYLE.test(path)) return 'Styles'
+  if (/\.html$/i.test(path)) return 'Page'
   if (/\.json$/i.test(path) || /(^|\/)[\w.-]+\.config\.[cm]?[jt]s$/i.test(path)) return 'Config'
-  if (/\.md$/i.test(path)) return 'Docs'
+  if (/\.mdx?$/i.test(path) && !/(^|\/)pages\//i.test(path)) return 'Docs'
   if (/(^|\/)(routes?|pages?)\//i.test(path) || /(^|\/)(page|layout|route)\.[jt]sx?$/i.test(path)) return 'Route'
   if (/(^|\/)components?\//i.test(path)) return 'Component'
-  if (/(^|\/)hooks?\//i.test(path)) return 'Hook'
+  if (/(^|\/)(hooks?|composables)\//i.test(path)) return 'Hook'
   if (/(^|\/)(api|server|services?)\//i.test(path)) return 'Service'
   if (/(^|\/)(types?|interfaces?)\/|\.d\.[cm]?ts$/i.test(path)) return 'Types'
-  return 'Module'
+  return COMPONENT.test(path) ? 'Component' : 'Module'
 }
 
 /** Nested index files are usually barrels, so `index` only counts at a package's root or its src folder. */
-function isEntrypoint(path: string) {
+function isEntrypoint(path: string, nuxt: boolean) {
   if (TEST.test(path)) return false
+  if (nuxt && /^(?:app\/)?app\.vue$/i.test(path)) return true
   return /(^|\/)(main|app|server|cli)\.([cm]?[jt]s|[jt]sx)$/i.test(path) || /^(?:(?:apps|packages)\/[^/]+\/)?(?:src\/)?index\.([cm]?[jt]s|[jt]sx)$/i.test(path)
+}
+
+type Frameworks = { next: boolean; nuxt: boolean; astro: boolean; svelteKit: boolean }
+
+/** Files a framework finds by name or folder, so nothing in the project has to import them. */
+function isFrameworkFile(path: string, frameworks: Frameworks) {
+  return (frameworks.svelteKit && /(^|\/)src\/(routes\/(.*\/)?\+[^/]+|hooks(\.(server|client))?\.[jt]s|params\/[^/]+|app\.html)$/i.test(path))
+    || (frameworks.nuxt && /(^|\/)(components|composables|layouts|middleware|modules|pages|plugins|server|utils)\/|(^|\/)(app|error)\.vue$/i.test(path))
+    || (frameworks.astro && /(^|\/)src\/(pages\/|content(\/|\.config|\/config)|middleware\.[jt]s$|actions\/index)/i.test(path))
+}
+
+/** Files named in a package manifest or a tool's config. `started` are the ones a package runs or exposes. */
+function manifestFiles(sources: { path: string; content: string }[], manifests: { dir: string; data: Manifest }[]) {
+  const known = new Set(sources.map((file) => file.path))
+  const listed = new Set<string>(), started = new Set<string>()
+  const locate = (dir: string, name: string) => {
+    const target = joinPath(dir, name)
+    if (!target) return undefined
+    return [target, target.replace(/\.([cm]?)js$/i, '.$1ts'), ...['.js', '.ts', '.mjs', '.cjs'].map((extension) => target + extension)].find((item) => known.has(item) && isCode(item))
+  }
+  for (const file of sources) {
+    if (!/\.config\.[cm]?[jt]s$|(^|\/)(package|project|angular|manifest|vercel|wrangler|\.[^/]+)\.json$/i.test(file.path) || file.content.length > 200_000) continue
+    for (const [name] of file.content.matchAll(/[\w@$+\-[\]()./]+/g)) if (/[./]/.test(name) && name.length < 300) { const target = locate(folderOf(file.path), name); if (target) listed.add(target) }
+  }
+  for (const { dir, data } of manifests) for (const name of [data.main, data.module, data.source, ...strings(data.bin)]) if (typeof name === 'string') { const target = locate(dir, name); if (target) started.add(target) }
+  return { listed, started }
+}
+
+/** Every string inside a manifest value, which may be a string, a list, or nested conditions. */
+function strings(value: unknown, depth = 0): string[] {
+  if (typeof value === 'string') return [value]
+  return value && typeof value === 'object' && depth < 6 ? Object.values(value).flatMap((item) => strings(item, depth + 1)) : []
+}
+
+function fileRoute(path: string, frameworks: Frameworks): RepoRoute | undefined {
+  if (TEST.test(path)) return undefined
+  const clean = (route: string) => `/${route.split('/').filter((part) => part && !/^\(.+\)$/.test(part)).join('/')}`.replace(/\/index$/i, '') || '/'
+  const svelte = frameworks.svelteKit ? path.match(/(?:^|\/)src\/routes\/(.*?)\+(page|server)(?:@[^./]*)?\.(?:svelte|[jt]s)$/i) : null
+  if (svelte) return svelte[2].toLowerCase() === 'server' ? { path: clean(svelte[1]), file: path, kind: 'SvelteKit endpoint' } : /\.svelte$/i.test(path) ? { path: clean(svelte[1]), file: path, kind: 'SvelteKit' } : undefined
+  const astro = frameworks.astro ? path.match(/(?:^|\/)src\/pages\/(.+)\.(?:astro|mdx?|html|[jt]s)$/i) : null
+  if (astro) return /(^|\/)_/.test(astro[1]) ? undefined : { path: clean(astro[1]), file: path, kind: 'Astro' }
+  const nuxt = frameworks.nuxt ? path.match(/(?:^|\/)pages\/(.+)\.vue$/i) : null
+  if (nuxt) return { path: clean(nuxt[1]), file: path, kind: 'Nuxt' }
+  const nitro = frameworks.nuxt ? path.match(/(?:^|\/)server\/(?:(api\/.+)|routes\/(.+))\.[jt]s$/i) : null
+  if (nitro) return { path: clean((nitro[1] ?? nitro[2]).replace(/\.(get|post|put|patch|delete)$/i, '')), file: path, kind: 'Nuxt endpoint' }
+  return nextRoute(path, frameworks.next)
+}
+
+/** Express-style handlers. A router's own path is shown, without the prefix it may be mounted under. */
+function serverRoutes(path: string, code: string): RepoRoute[] {
+  if (!/["'](express|fastify|hono|polka|restify|koa-router|@koa\/router)["']/.test(code)) return []
+  return [...code.matchAll(/\b[\w$]{0,40}(?:app|router|server|fastify|routes?)\s*\.\s*(get|post|put|patch|delete|all)\s*\(\s*["'](\/[^"'\s]*)["']/gi)].map((match) => ({ path: match[2], file: path, kind: `${match[1].toUpperCase()} endpoint` }))
 }
 
 function nextRoute(path: string, usesNext: boolean): RepoRoute | undefined {
@@ -228,8 +398,11 @@ function nextRoute(path: string, usesNext: boolean): RepoRoute | undefined {
   return undefined
 }
 
-function reactRouterRoutes(path: string, code: string, resolve: (specifier: string) => string | undefined): RepoRoute[] {
-  const objects = /\b(create(Browser|Hash|Memory)Router|useRoutes|RouteObject)\b/.test(code)
+function routerRoutes(path: string, code: string, resolve: (specifier: string) => string | undefined): RepoRoute[] {
+  const files = [...code.matchAll(/\bcreate(?:Lazy)?FileRoute\s*\(\s*["']([^"'\s]+)["']/g)].map((match) => ({ path: match[1], file: path, kind: 'TanStack Router' }))
+  if (files.length) return files
+  const kind = /["']vue-router["']/.test(code) ? 'Vue Router' : /["']@angular\/router["']/.test(code) ? 'Angular' : 'React Router'
+  const objects = kind !== 'React Router' || /\b(create(Browser|Hash|Memory)Router|useRoutes|RouteObject)\b/.test(code)
   if (!objects && !/<Route\b/.test(code)) return []
 
   const components = new Map<string, string>()
@@ -246,7 +419,7 @@ function reactRouterRoutes(path: string, code: string, resolve: (specifier: stri
   const join = (parent: string, child: string) => child.startsWith('/') ? child : `${parent.replace(/\/?\*?$/, '')}/${child}`.replace(/(.)\/$/, '$1')
   // Wrappers such as <RequireAuth><Home /></RequireAuth> are common, so prefer the innermost local component.
   const targetIn = (text: string) => [...text.matchAll(/<([A-Z][\w$]*)/g)].map((match) => components.get(match[1])).filter(Boolean).pop()
-  const add = (route: string, file: string | undefined) => { if (file) routes.push({ path: route || '/', file, kind: 'React Router' }) }
+  const add = (route: string, file: string | undefined) => { if (file) routes.push({ path: route || '/', file, kind }) }
 
   const parents: string[] = []
   for (const match of code.matchAll(/<\/Route\s*>|<Route\b/g)) {
@@ -281,8 +454,8 @@ function reactRouterRoutes(path: string, code: string, resolve: (specifier: stri
       while (parent && parent.path === undefined) parent = parent.parent
       const segment = own.match(/(?:^|[,\s])path\s*:\s*["']([^"']*)["']/)?.[1]
       const handler = own.match(/\belement\s*:\s*([\s\S]*)/)?.[1]
-      const component = own.match(/\bComponent\s*:\s*([\w$]+)/)?.[1]
-      const lazy = own.match(/\blazy\s*:[^,]*?\bimport\s*\(\s*["']([^"']+)["']/)?.[1]
+      const component = own.match(/\b[cC]omponent\s*:\s*([\w$]+)/)?.[1]
+      const lazy = own.match(/\b(?:lazy|component|loadComponent)\s*:[^,]*?\bimport\s*\(\s*["']([^"']+)["']/)?.[1]
       if (segment !== undefined) block.path = join(parent?.path ?? '', segment)
       if (segment === undefined && !/\bindex\s*:\s*true\b/.test(own)) continue
       add(block.path ?? parent?.path ?? '/', handler ? targetIn(handler.split(/,\s*[\w$]+\s*:/)[0]) : component ? components.get(component) : lazy ? resolve(lazy) : undefined)
@@ -319,22 +492,49 @@ function createResolver(sources: { path: string; content: string }[], manifests:
     if (base === undefined && !paths) continue
     scopes.push({ dir: folderOf(path), base, paths: Object.entries(paths ?? {}).filter(([, targets]) => Array.isArray(targets)).map(([pattern, targets]) => {
       const star = pattern.indexOf('*')
-      return { prefix: star < 0 ? pattern : pattern.slice(0, star), suffix: star < 0 ? '' : pattern.slice(star + 1), exact: star < 0, targets: targets.flatMap((target) => { const joined = joinPath(pathsDir, target); return joined === undefined ? [] : [joined] }) }
+      return { prefix: star < 0 ? pattern : pattern.slice(0, star), suffix: star < 0 ? '' : pattern.slice(star + 1), exact: star < 0, targets: targets.flatMap((target) => { const joined = joinPath(pathsDir, target); return joined === undefined ? [] : [joined] }),
+        // A bare "*" pattern also matches npm packages, so a miss there says nothing.
+        certain: Boolean(pattern.slice(0, star < 0 ? undefined : star)) }
     }).sort((a, b) => b.prefix.length - a.prefix.length) })
   }
   // The nearest config to a file wins.
   scopes.sort((a, b) => b.dir.length - a.dir.length)
-  const packages = manifests.flatMap(({ dir, data }) => dir && typeof data.name === 'string' && data.name ? [{ dir, name: data.name }] : [])
+  const within = (dir: string, path: string) => !dir || path.startsWith(`${dir}/`)
+  const paths = [...known]
+  for (const file of sources) if (/(^|\/)(vite|vitest|webpack|astro|svelte|nuxt|rspack|rsbuild|electron\.vite|next|metro|babel)\.config\.[cm]?[jt]s$|(^|\/)\.babelrc$/i.test(file.path)) {
+    const dir = folderOf(file.path)
+    const found = bundlerAliases(maskSource(file.content)).flatMap(({ key, target }) => {
+      const base = joinPath(dir, target)
+      // Aliases can also rename npm packages, so keep only the ones that lead to project files.
+      if (base === undefined || !paths.some((path) => path === base || within(base, path) || path.startsWith(`${base}.`))) return []
+      const name = key.replace(/\/$/, '')
+      return [{ prefix: `${name}/`, suffix: '', exact: false, targets: [`${base ? `${base}/` : ''}*`], certain: true }, ...(key.endsWith('/') ? [] : [{ prefix: name, suffix: '', exact: true, targets: [base], certain: true }])]
+    })
+    if (found.length) scopes.push({ dir, paths: found })
+  }
+  for (const { dir, data } of manifests) if (data.imports && typeof data.imports === 'object') scopes.push({ dir, paths: Object.entries(data.imports).filter(([key]) => key.startsWith('#')).map(([key, value]) => {
+    const star = key.indexOf('*')
+    return { prefix: star < 0 ? key : key.slice(0, star), suffix: star < 0 ? '' : key.slice(star + 1), exact: star < 0, targets: strings(value).filter((target) => target.startsWith('.')).flatMap((target) => sourceTargets(dir, target)), certain: strings(value).every((target) => target.startsWith('.')) }
+  }) })
+  scopes.sort((a, b) => b.dir.length - a.dir.length)
+  const packages = manifests.flatMap(({ dir, data }) => dir && typeof data.name === 'string' && data.name ? [{ dir, name: data.name, data }] : [])
+  const roots = [...new Set([...manifests.map(({ dir }) => dir), ''])].sort((a, b) => b.length - a.length)
 
-  return (from: string, raw: string): Resolution => {
-    const specifier = raw.replace(/[?#].*$/, '') || raw
+  return (from: string, raw: string, style = false): Resolution => {
+    let specifier = raw.replace(/(?!^)[?#].*$/, '') || raw
     // Images, fonts, and other formats are not mapped, so a missing one is not a broken link.
-    const local = !/\.(?!(?:[cm]?[jt]s|[jt]sx|css|scss|json|md)$)(svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp[34]|webm|wav|pdf|glsl|frag|vert|wasm|vue|svelte|astro|graphql|gql|txt|html|ya?ml|less|sass|node|glb|gltf|hdr)$/i.test(specifier)
+    const local = !/\.min\.(js|css)$|\.(svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp[34]|webm|wav|pdf|glsl|frag|vert|wasm|graphql|gql|txt|ya?ml|styl|node|glb|gltf|hdr)$/i.test(specifier)
     const folder = folderOf(from)
-    if (/\.s?css$/i.test(from)) {
-      const target = joinPath(folder, specifier.replace(/^~/, ''))
-      const file = find(target) ?? find(target?.replace(/([^/]+)$/, '_$1'))
-      return { file, local: local && specifier.startsWith('.') }
+    if (style) {
+      // `~package` is an older way to say that the path is not relative.
+      specifier = specifier.replace(/^~(?=[^/])/, '')
+      const target = specifier.startsWith('/') ? undefined : joinPath(folder, specifier)
+      const file = find(target) ?? find(target?.replace(/([^/]+)$/, '_$1')) ?? find(target && `${target}/_index`)
+      if (file || specifier.startsWith('.')) return { file, local }
+    }
+    if (specifier.startsWith('/')) {
+      const file = [...roots.filter((dir) => within(dir, from)), folder].flatMap((dir) => [joinPath(dir, specifier), joinPath(dir, `public${specifier}`)]).map(find).find(Boolean)
+      return { file, local: false }
     }
     if (specifier.startsWith('.')) return { file: find(joinPath(folder, specifier)), local }
     let matched = false
@@ -344,17 +544,63 @@ function createResolver(sources: { path: string; content: string }[], manifests:
         if (alias.exact ? specifier !== alias.prefix : !(specifier.startsWith(alias.prefix) && specifier.endsWith(alias.suffix) && specifier.length >= alias.prefix.length + alias.suffix.length)) continue
         const rest = alias.exact ? '' : specifier.slice(alias.prefix.length, specifier.length - alias.suffix.length)
         for (const target of alias.targets) { const file = find(target.replace('*', () => rest)); if (file) return { file, local } }
-        // A bare "*" pattern also matches npm packages, so a miss there says nothing.
-        if (alias.prefix) matched = true
+        if (alias.certain) matched = true
       }
       if (scope.base !== undefined) { const file = find(joinPath(scope.base, specifier)); if (file) return { file, local } }
     }
     const owner = packages.find(({ name }) => specifier === name || specifier.startsWith(`${name}/`))
     if (owner) {
       const rest = specifier.slice(owner.name.length + 1)
-      const file = rest ? find(joinPath(owner.dir, rest)) ?? find(joinPath(owner.dir, `src/${rest}`)) : find(`${owner.dir}/src/index`) ?? find(`${owner.dir}/index`)
+      const file = find(exportTarget(owner.data, rest).flatMap((target) => sourceTargets(owner.dir, target)).find((target) => find(target))) ?? (rest ? find(joinPath(owner.dir, rest)) ?? find(joinPath(owner.dir, `src/${rest}`)) : find(`${owner.dir}/src/index`) ?? find(`${owner.dir}/index`))
       if (file) return { file, local }
     }
+    // Without a config that says otherwise, these prefixes nearly always mean the package's source folder.
+    const usual = specifier.match(/^(?:@|~|~~|@@)\/(.+)$/)?.[1] ?? specifier.match(/^\$(lib(?:\/.+)?)$/)?.[1]
+    if (usual && !matched) for (const dir of roots) if (within(dir, from)) for (const base of ['src', 'app', '']) { const file = find(joinPath(dir, `${base}/${usual}`)); if (file) return { file, local } }
     return { local: local && matched }
   }
+}
+
+/** A manifest usually names the built file, so also look where its source would be. */
+function sourceTargets(dir: string, target: string) {
+  return [target, target.replace(/(^|\/)(dist|build|lib|out)\//, '$1src/'), target.replace(/(^|\/)(dist|build|lib|out)\//, '$1')].flatMap((item) => {
+    const joined = joinPath(dir, item.replace(/\.d\.[cm]?ts$/, '.ts'))
+    return joined === undefined ? [] : [joined]
+  })
+}
+
+/** The files a package's `exports` map, or its older fields, name for a subpath. */
+function exportTarget(data: Manifest, rest: string) {
+  const exported = data.exports
+  const wanted = rest ? `./${rest}` : '.'
+  if (typeof exported === 'string') return rest ? [] : [exported]
+  if (exported && typeof exported === 'object') {
+    const entries = Object.entries(exported)
+    if (!entries.some(([key]) => key.startsWith('.'))) return rest ? [] : strings(exported)
+    for (const [key, value] of entries) {
+      const star = key.indexOf('*')
+      if (key === wanted) return strings(value)
+      if (star >= 0 && wanted.startsWith(key.slice(0, star)) && wanted.endsWith(key.slice(star + 1)) && wanted.length >= key.length - 1) return strings(value).map((target) => target.replace('*', () => wanted.slice(star, wanted.length - (key.length - star - 1))))
+    }
+  }
+  return rest ? [] : [data.source, data.module, data.main].filter((item): item is string => typeof item === 'string')
+}
+
+/** Reads `alias` entries whose target is written as a path, such as `'@': path.resolve(__dirname, 'src')`. */
+function bundlerAliases(code: string) {
+  const found: { key: string; target: string }[] = []
+  let done = 0
+  for (const match of code.matchAll(/\balias\s*:\s*([[{])/g)) {
+    const from = match.index + match[0].length
+    if (from < done) continue
+    let depth = 1, end = from
+    for (; end < code.length && depth; end++) { if ('[{'.includes(code[end])) depth++; else if (']}'.includes(code[end])) depth-- }
+    done = end
+    const block = code.slice(from, end - 1)
+    const pathIn = (text: string) => { const parts = [...text.matchAll(/["']([^"'\s]+)["']/g)].map((item) => item[1]); return parts.length ? parts.join('/').replace(/^\/+/, '').replace(/\/\*?$/, '') : undefined }
+    const add = (key: string | undefined, value: string) => { const target = pathIn(value); if (key && target) found.push({ key, target }) }
+    if (match[1] === '[') { for (const item of block.split(/\bfind\s*:/).slice(1)) add(item.match(/^\s*["']([^"'\s]+)["']/)?.[1], item.split(/\breplacement\s*:/)[1] ?? '') }
+    else { const keys = [...block.matchAll(/(?:["']([^"'\s]+)["']|([\w$]+))\s*:/g)]; keys.forEach((key, index) => add(key[1] ?? key[2], block.slice(key.index + key[0].length, keys[index + 1]?.index))) }
+  }
+  return found
 }

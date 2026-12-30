@@ -5,13 +5,14 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js'
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js'
 import { UNRELATED, type GraphNode, type Neighbourhood } from '../graph'
 
-const COLORS = { selected: 0xb7e07a, in: 0xe3ab62, out: 0x7dbfd6, idle: 0x4b5852, idleDense: 0x2c3632, plate: 0x9fb0a6, unrelated: 0x7f8d86 }
+// Kept in step with the custom properties at the top of styles.css.
+const COLORS = { selected: 0xb8005c, in: 0x99490a, out: 0x00639c, idle: 0x9fb0b8, idleDense: 0xd3dde1, plate: 0x14232b, unrelated: 0x6f838d }
 const FOV = 32
 const CURVE_STEPS = 18
 const TWEEN_MS = 420
 const HOME = { azimuth: -0.4, polar: 1.27 }
 
-type Placed = GraphNode & { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshStandardMaterial>; from: THREE.Vector3; to: THREE.Vector3; radius: number }
+type Placed = GraphNode & { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>; from: THREE.Vector3; to: THREE.Vector3; radius: number }
 export type GraphScene = ReturnType<typeof createGraphScene>
 
 const hopColor = (hop: number) => hop === UNRELATED ? COLORS.unrelated : hop === 0 ? COLORS.selected : hop < 0 ? COLORS.in : COLORS.out
@@ -32,10 +33,6 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
 
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 200)
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x35403a, 2.4))
-  const key = new THREE.DirectionalLight(0xffffff, 1.8)
-  key.position.set(-3, 6, 8)
-  scene.add(key)
 
   const controls = new OrbitControls(camera, canvas)
   controls.enablePan = false
@@ -53,9 +50,9 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   const sphere = new THREE.SphereGeometry(1, 28, 20)
   const cone = new THREE.ConeGeometry(0.085, 0.24, 14)
   const coneMaterial = new THREE.MeshBasicMaterial()
-  const lineMaterial = new LineMaterial({ linewidth: 1.8, vertexColors: true, transparent: true, opacity: 0.95 })
-  const plateFill = new THREE.MeshBasicMaterial({ color: COLORS.plate, transparent: true, opacity: 0.045, side: THREE.DoubleSide, depthWrite: false })
-  const plateLine = new THREE.LineBasicMaterial({ color: COLORS.plate, transparent: true, opacity: 0.2 })
+  const lineMaterial = new LineMaterial({ linewidth: 2, vertexColors: true, transparent: true, opacity: 0.95 })
+  const plateFill = new THREE.MeshBasicMaterial({ color: COLORS.plate, transparent: true, opacity: 0.03, side: THREE.DoubleSide, depthWrite: false })
+  const plateLine = new THREE.LineBasicMaterial({ color: COLORS.plate, transparent: true, opacity: 0.28 })
   const plates = new THREE.Group()
   scene.add(plates)
 
@@ -80,7 +77,8 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   const invalidate = () => { if (!frame && !disposed && onScreen && !document.hidden && size.width) frame = requestAnimationFrame(draw) }
 
   function layout() {
-    const whole = graph.nodes[0].layer !== undefined
+    // Folder maps are small enough for the roomier layout that nearby files use.
+    const whole = graph.nodes[0].layer !== undefined && !graph.nodes[0].folder
     const layers = new Map<number, GraphNode[]>()
     for (const node of [...graph.nodes].sort((a, b) => whole ? a.path.localeCompare(b.path) : 0)) { const layer = node.layer ?? node.hop; const list = layers.get(layer); if (list) list.push(node); else layers.set(layer, [node]) }
     const hops = [...layers.keys()].sort((a, b) => a - b)
@@ -131,12 +129,13 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
       extent = { x: 2.5, y: ((rows.length - 1) / 2) * gap }
     } else {
       const tallest = Math.max(...hops.map((hop) => layers.get(hop)!.length))
-      const height = Math.max(3.6, tallest * 1.15 + 0.9)
+      const spacing = graph.nodes[0].folder ? 1.9 : 1.15
+      const height = Math.max(3.6, tallest * spacing + 0.9)
       const middle = (hops[0] + hops[hops.length - 1]) / 2
       for (const hop of hops) {
         const items = layers.get(hop)!
         const x = (hop - middle) * 3.5
-        const gap = Math.min(1.7, (height - 0.9) / items.length)
+        const gap = Math.min(Math.max(1.7, spacing), (height - 0.9) / items.length)
         items.forEach((node, index) => spots.set(node.path, new THREE.Vector3(x, ((items.length - 1) / 2 - index) * gap, items.length > 1 ? (index % 2 ? 0.45 : -0.45) : 0)))
         addPlate(3, height, new THREE.Vector3(x, 0, 0), 'y')
         headings.push({ key: `hop:${hop}`, point: new THREE.Vector3(x, height / 2, 0) })
@@ -282,8 +281,8 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
     nodes = new Map()
     for (const node of next.nodes) {
       const old = previous.get(node.path)
-      const mesh = old?.mesh ?? new THREE.Mesh(sphere, new THREE.MeshStandardMaterial({ roughness: 0.5 }))
-      const radius = node.hop === 0 ? 0.25 : Math.abs(node.hop) === 1 ? 0.16 : node.hop === UNRELATED ? 0.09 : 0.11
+      const mesh = old?.mesh ?? new THREE.Mesh(sphere, new THREE.MeshBasicMaterial())
+      const radius = node.folder ? Math.min(portrait ? 0.26 : 0.34, 0.12 + Math.sqrt(node.folder.files.length) * 0.02) : node.hop === 0 ? 0.25 : Math.abs(node.hop) === 1 ? 0.16 : node.hop === UNRELATED ? 0.09 : 0.11
       if (!old) { mesh.position.copy(origin); scene.add(mesh) }
       mesh.scale.setScalar(radius)
       mesh.material.color.set(hopColor(node.hop))

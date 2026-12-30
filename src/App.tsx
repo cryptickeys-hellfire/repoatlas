@@ -1,18 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
-import { AnimatePresence, motion, MotionConfig, useReducedMotion } from 'motion/react'
-import '@fontsource-variable/space-grotesk'
-import '@fontsource-variable/jetbrains-mono'
-import { Download, FileArchive, FolderOpen, GitBranch, Layers3, LockKeyhole, Map as MapIcon, Route, Search, Stethoscope, TestTube2, Undo2, X } from 'lucide-react'
-import { analyzeRepository, isMappable, rootManifest, type RepoModel } from './analyzer'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { AnimatePresence, motion, MotionConfig } from 'motion/react'
+import '@fontsource-variable/overpass'
+import '@fontsource-variable/overpass-mono'
+import { Download, FileArchive, FolderOpen, Layers3, Map as MapIcon, Route, Search, Stethoscope, TestTube2, X } from 'lucide-react'
+import { analyzeRepository, type RepoModel } from './analyzer'
 import { demoRepository } from './demo'
 import { fileName, importCycles, mostConnected, plural, startingFile, unimportedFiles } from './graph'
-import Aurora from './components/Aurora'
+import { directoryPicker, MAX_FILES, readDirectory, readDroppedFolder, readFileList, readZip, type Project } from './importer'
+import { forgetProject, rememberSelection, saveProject, savedSelection, type SavedProject } from './storage'
 import SearchDialog from './components/SearchDialog'
-import { ChecksView, ModulesView, Overview, RoutesView, TestsView, type View } from './views'
+import { ChecksView, ModulesView, Overview, reveal, RoutesView, TestsView, type View } from './views'
 
-const MAX_BYTES = 30 * 1024 * 1024
-const MAX_ZIP_BYTES = 100 * 1024 * 1024
-const MAX_FILES = 1500
 const isMac = /mac|iphone|ipad/i.test(navigator.platform)
 const VIEWS: { id: View; label: string; short: string; icon: typeof Route }[] = [
   { id: 'overview', label: 'Overview', short: 'Overview', icon: MapIcon },
@@ -22,32 +20,14 @@ const VIEWS: { id: View; label: string; short: string; icon: typeof Route }[] = 
   { id: 'checks', label: 'Checks', short: 'Checks', icon: Stethoscope },
 ]
 
-async function readZip(file: File) {
-  if (file.size > MAX_ZIP_BYTES) throw new Error('That ZIP is larger than 100 MB. Choose a smaller source archive.')
-  const { default: JSZip } = await import('jszip')
-  const zip = await JSZip.loadAsync(file).catch(() => { throw new Error('That file couldn’t be read as a ZIP. Export the project again and retry.') })
-  const items = Object.values(zip.files).filter((item) => !item.dir && isMappable(item.name))
-  if (items.length > MAX_FILES) throw new Error(`This archive has ${items.length.toLocaleString()} source files, and the limit is 1,500. Try one package or folder from it.`)
-  const expandedBytes = items.reduce((total, item) => total + ((item as typeof item & { _data?: { uncompressedSize?: number } })._data?.uncompressedSize ?? 0), 0)
-  if (expandedBytes > MAX_BYTES) throw new Error('This archive has more than 30 MB of source. Try one package or folder from it.')
-  const entries = await Promise.all(items.map(async (item) => ({ path: item.name, content: await item.async('string') })))
-  return entries.filter((entry) => entry.content.length <= 600_000)
-}
-
-async function readFolder(files: File[]) {
-  const candidates = files.filter((file) => isMappable(file.webkitRelativePath || file.name) && file.size <= 600_000)
-  if (candidates.length > MAX_FILES) throw new Error(`This folder has ${candidates.length.toLocaleString()} source files, and the limit is 1,500. Try opening one package or subfolder.`)
-  if (candidates.reduce((total, file) => total + file.size, 0) > MAX_BYTES) throw new Error('This folder has more than 30 MB of source. Try opening one package or subfolder.')
-  return Promise.all(candidates.map(async (file) => ({ path: file.webkitRelativePath || file.name, content: await file.text() })))
-}
-
 const viewFromUrl = (): View => VIEWS.find((item) => `#${item.id}` === window.location.hash)?.id ?? 'overview'
 
-export default function App() {
-  const reduceMotion = Boolean(useReducedMotion())
-  const [repo, setRepo] = useState<RepoModel>(demoRepository)
+export default function App({ saved }: { saved?: SavedProject }) {
+  const [repo, setRepo] = useState<RepoModel>(() => saved ? analyzeRepository(saved.files, saved.name, 'local') : demoRepository)
+  const [directory, setDirectory] = useState(saved?.directory)
   const [view, setView] = useState<View>(viewFromUrl)
-  const [selectedPath, setSelectedPath] = useState(() => startingFile(demoRepository))
+  const [selectedPath, setSelectedPath] = useState(() => { const last = savedSelection(); return repo.files.some((file) => file.path === last) ? last! : startingFile(repo) })
+  const [line, setLine] = useState<number>()
   const [searchOpen, setSearchOpen] = useState(false)
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -70,57 +50,94 @@ export default function App() {
     return () => { window.removeEventListener('keydown', shortcut); window.removeEventListener('popstate', navigate) }
   }, [])
 
+  useEffect(() => { if (repo.source === 'local') rememberSelection(selectedPath) }, [repo, selectedPath])
+
   function openSearch() { if (!shellRef.current?.inert) returnFocus.current = document.activeElement as HTMLElement | null; setSearchOpen(true) }
   function closeSearch() { setSearchOpen(false); requestAnimationFrame(() => returnFocus.current?.focus()) }
   function show(next: View) { if (next !== viewFromUrl()) window.history.pushState(null, '', `#${next}`); setView(next); window.scrollTo({ top: 0 }) }
-  function openRepository(next: RepoModel) { setRepo(next); setSelectedPath(startingFile(next)); show('overview') }
-  function openSample() { openRepository(demoRepository); setNotice({ text: 'Opened the sample workspace.' }) }
+  function select(path: string) { setSelectedPath(path); setLine(undefined) }
+  /** Opens a file on the overview with one of its lines in view. */
+  function jump(path: string, target?: number) {
+    setSelectedPath(path); setLine(target); show('overview')
+    if (target) requestAnimationFrame(() => reveal('overview-source', true))
+  }
+  function openRepository(next: RepoModel) { setRepo(next); select(startingFile(next)); show('overview') }
+  function closeProject() { setDirectory(undefined); void forgetProject(); openRepository(demoRepository); setNotice({ text: `Closed ${repo.name} and removed its copy from this browser.` }) }
 
-  async function loadFiles(files: File[], origin: 'zip' | 'folder') {
+  async function load(read: () => Promise<Project>, source?: FileSystemDirectoryHandle, rescan = false) {
     if (busy) return
     setBusy(true); setNotice(null)
     try {
-      const entries = origin === 'zip' ? await readZip(files[0]) : await readFolder(files)
-      if (!entries.length) throw new Error('No readable project files found. Choose a source folder or ZIP archive.')
-      const allPaths = entries.map((entry) => entry.path.replace(/\\/g, '/').split('/'))
-      const commonRoot = allPaths.every((path) => path.length > 1 && path[0] === allPaths[0][0]) ? allPaths[0][0] : ''
-      const normalized = entries.map((entry) => ({ ...entry, path: commonRoot ? entry.path.replace(/\\/g, '/').slice(commonRoot.length + 1) : entry.path }))
-      const manifest = rootManifest(normalized)
-      let declaredName: unknown
-      try { declaredName = manifest ? JSON.parse(manifest.content).name : '' } catch { /* malformed manifests are still explorable */ }
-      const name = (typeof declaredName === 'string' && declaredName) || commonRoot || 'Local repository'
-      const next = analyzeRepository(normalized, name, 'local')
-      if (!next.files.length) throw new Error('No supported source files found. RepoAtlas maps JavaScript and TypeScript repositories.')
-      openRepository(next)
-      setNotice({ text: `Mapped ${plural(next.files.length, 'file')} from ${name}. Nothing left this browser.` })
+      const project = await read()
+      const next = analyzeRepository(project.files, project.name, 'local')
+      if (!next.files.length) throw new Error('No supported source files found. RepoAtlas maps JavaScript and TypeScript projects.')
+      const kept = await saveProject({ name: project.name, files: project.files, directory: source })
+      setDirectory(source)
+      const skipped = project.skipped ? ` Left out ${plural(project.skipped, 'document and data file')} to stay within ${MAX_FILES.toLocaleString()}.` : ''
+      if (rescan) {
+        const before = new Map(repo.files.map((file) => [file.path, file.content]))
+        const changed = next.files.filter((file) => before.get(file.path) !== file.content).length + repo.files.filter((file) => !next.files.some((item) => item.path === file.path)).length
+        setRepo(next)
+        if (!next.files.some((file) => file.path === selectedPath)) select(startingFile(next))
+        setNotice({ text: `${changed ? `Rescanned ${project.name}. ${plural(changed, 'file')} changed.` : `Rescanned ${project.name}. Nothing has changed.`}${skipped}` })
+      } else {
+        openRepository(next)
+        setNotice({ text: `Mapped ${plural(next.files.length, 'file')} from ${project.name}. ${kept ? 'It stays open after a refresh.' : 'The browser had no room to keep it, so a refresh will close it.'}${skipped}` })
+      }
     } catch (error) {
-      setNotice({ text: error instanceof Error ? error.message : 'Could not open that repository. Try a smaller ZIP or source folder.', error: true })
+      setNotice({ text: error instanceof Error && error.message ? error.message : 'Could not open that project. Try a smaller ZIP or source folder.', error: true })
     } finally { setBusy(false) }
+  }
+
+  async function chooseFolder() {
+    const picker = directoryPicker()
+    if (!picker) { folderRef.current?.click(); return }
+    let chosen: FileSystemDirectoryHandle
+    try { chosen = await picker({ mode: 'read' }) } catch (error) {
+      // Closing the picker is not an error. Some embedded pages block it, and the older input still works there.
+      if (!(error instanceof DOMException && error.name === 'AbortError')) folderRef.current?.click()
+      return
+    }
+    await load(() => readDirectory(chosen), chosen)
+  }
+
+  async function rescan() {
+    if (!directory) return
+    const handle = directory as FileSystemDirectoryHandle & { requestPermission?: (options: { mode: 'read' }) => Promise<PermissionState> }
+    const state = await handle.requestPermission?.({ mode: 'read' }).catch(() => 'denied')
+    if (state && state !== 'granted') { setNotice({ text: 'The browser needs permission to read that folder again. Choose Rescan and allow it, or use Open project.', error: true }); return }
+    await load(() => readDirectory(directory).catch((error) => { throw error instanceof DOMException ? new Error('That folder can’t be read any more. It may have been moved or renamed, so open it again.') : error }), directory, true)
   }
 
   const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files')
   function onDrop(event: DragEvent) {
     if (!hasFiles(event)) return
     event.preventDefault(); setDragging(false)
+    // Dropped items can only be read during the event, so take everything needed before waiting.
+    const item = event.dataTransfer.items[0] as (DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> }) | undefined
     const file = event.dataTransfer.files[0]
-    if (file?.name.toLowerCase().endsWith('.zip')) void loadFiles([file], 'zip')
-    else setNotice({ text: 'Only ZIP archives can be dropped here. To open a folder, use Open project.', error: true })
+    const entry = item?.webkitGetAsEntry?.()
+    if (entry?.isDirectory) {
+      const pending = item?.getAsFileSystemHandle?.().catch(() => null) ?? Promise.resolve(null)
+      void pending.then((handle) => handle?.kind === 'directory' ? load(() => readDirectory(handle as FileSystemDirectoryHandle), handle as FileSystemDirectoryHandle) : load(() => readDroppedFolder(entry as FileSystemDirectoryEntry)))
+    } else if (file?.name.toLowerCase().endsWith('.zip')) void load(() => readZip(file))
+    else setNotice({ text: 'Drop a project folder or a ZIP archive to map it.', error: true })
   }
 
   function exportReport() {
     const section = (title: string, rows: string[]) => rows.length ? [`## ${title}`, ...rows, ''] : []
     const lines = [
-      `# ${repo.name} — RepoAtlas map`, '', `Analyzed ${new Date(repo.analyzedAt).toLocaleString()}`, '',
+      `# Map of ${repo.name}`, '', `Made with RepoAtlas, ${new Date(repo.analyzedAt).toLocaleString()}`, '',
       `- ${plural(repo.files.length, 'file')}`, `- ${plural(repo.edges.length, 'internal import')}`, `- ${plural(repo.routes.length, 'route')}`, `- ${plural(repo.tests.length, 'test file')}`, `- ${plural(unresolved, 'unresolved import')}`, '',
       ...section('Entry points', repo.entrypoints.map((path) => `- \`${path}\``)),
-      ...section('Routes', repo.routes.map((route) => `- \`${route.path}\` — \`${route.file}\` (${route.kind})`)),
-      ...section('Most connected files', hubs.map((hub) => `- \`${hub.path}\` — used by ${hub.usedBy}, imports ${hub.imports}`)),
+      ...section('Routes', repo.routes.map((route) => `- \`${route.path}\`: \`${route.file}\` (${route.kind})`)),
+      ...section('Most connected files', hubs.map((hub) => `- \`${hub.path}\`: used by ${hub.usedBy}, imports ${hub.imports}`)),
       ...section('Project scripts', repo.scripts.map((script) => `- \`${script.name}\`: \`${script.command}\``)),
       ...section('Import cycles', importCycles(repo).map((cycle) => `- ${[...cycle.loop, cycle.loop[0]].map((path) => `\`${path}\``).join(' → ')}${cycle.files > cycle.loop.length ? ` (${cycle.files} files tangled)` : ''}`)),
       ...section('Not imported anywhere', unimportedFiles(repo).map((path) => `- \`${path}\``)),
       ...section('Unresolved imports', repo.files.filter((file) => file.unresolved.length).map((file) => `- \`${file.path}\`: ${file.unresolved.map((item) => `\`${item}\``).join(', ')}`)),
-      ...section('File map', repo.files.map((file) => `- \`${file.path}\` — ${file.role}${file.dependencies.length ? ` → ${file.dependencies.map((dep) => `\`${dep}\``).join(', ')}` : ''}`)),
-      '> Generated locally by RepoAtlas from source text. Bundler-only aliases and runtime behavior are not covered.',
+      ...section('File map', repo.files.map((file) => `- \`${file.path}\`: ${file.role}${file.dependencies.length ? ` → ${file.dependencies.map((dep) => `\`${dep}\``).join(', ')}` : ''}`)),
+      '> Built from source text without running it, so some links can be missing.',
     ]
     const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown' }))
     const anchor = document.createElement('a')
@@ -128,40 +145,38 @@ export default function App() {
     setNotice({ text: `Exported ${anchor.download}.` })
   }
 
+  // Stable, so memoised file rows are not redrawn on every selection.
+  const selectFile = useCallback(select, [])
   const counts: Record<View, number | undefined> = { overview: undefined, routes: repo.routes.length + repo.entrypoints.length, modules: repo.files.length, tests: repo.tests.length, checks: issues }
-  const viewProps = { repo, selected, onSelect: setSelectedPath, onView: show }
+  const viewProps = { repo, selected, line, onSelect: selectFile, onView: show, onJump: jump }
   const current = VIEWS.find((item) => item.id === view)!
 
   return <MotionConfig reducedMotion="user">
-    <input ref={folderRef} hidden type="file" multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void loadFiles(files, 'folder') }} />
-    <input ref={zipRef} hidden type="file" accept=".zip,application/zip" onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void loadFiles(files, 'zip') }} />
+    <input ref={folderRef} hidden type="file" multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void load(() => readFileList(files)) }} />
+    <input ref={zipRef} hidden type="file" accept=".zip,application/zip" onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void load(() => readZip(files[0])) }} />
     <div className="app-shell" ref={shellRef} inert={searchOpen} onDrop={onDrop} onDragOver={(event) => { if (hasFiles(event)) { event.preventDefault(); setDragging(true) } }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false) }}>
       <a className="skip-link" href="#content">Skip to content</a>
       <header className="topbar">
-        <div className="wordmark"><span className="brand-mark" aria-hidden="true"><GitBranch size={16} strokeWidth={2.5} /></span>RepoAtlas</div>
+        <div className="wordmark">{/* The symbol survey maps use for a triangulation point. */}<svg width="24" height="22" viewBox="0 0 24 22" aria-hidden="true"><path d="M12 2 22.5 20.5h-21Z" fill="#fff" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round" /><circle cx="12" cy="14.4" r="2.7" fill="var(--selected)" /></svg>RepoAtlas</div>
         <button className="search-trigger" onClick={openSearch} aria-label="Search files and symbols"><Search size={16} aria-hidden="true" /><span>Search files and symbols</span><kbd>{isMac ? '⌘K' : 'Ctrl K'}</kbd></button>
         <div className="top-actions">
           <button className="button button-quiet" onClick={exportReport} title="Export map as Markdown"><Download size={16} aria-hidden="true" /><span>Export map</span></button>
           <button className="button top-import" onClick={() => zipRef.current?.click()} disabled={busy} title="Import a ZIP archive"><FileArchive size={16} aria-hidden="true" /><span>Import ZIP</span></button>
-          <button className="button button-primary top-import" onClick={() => folderRef.current?.click()} disabled={busy} title="Open a local folder"><FolderOpen size={16} aria-hidden="true" /><span>Open project</span></button>
+          <button className="button button-primary top-import" onClick={() => void chooseFolder()} disabled={busy} title="Open a local folder"><FolderOpen size={16} aria-hidden="true" /><span>Open project</span></button>
         </div>
       </header>
 
       <aside className="sidebar">
-        <nav className="side-nav" aria-label="Views">{VIEWS.map(({ id, label, short, icon: Icon }) => <button key={id} className="nav-item" aria-label={label} aria-current={view === id ? 'page' : undefined} onClick={() => show(id)}>{view === id && <motion.span layoutId="nav-active" className="nav-active" transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }} />}<Icon size={18} aria-hidden="true" /><span className="nav-long">{label}</span><span className="nav-short">{short}</span>{counts[id] !== undefined && <small>{counts[id]}</small>}</button>)}</nav>
-        {hubs.length > 0 && <div className="side-files"><h2>Most connected</h2>{hubs.map((hub) => <button key={hub.path} title={`${hub.path}: used by ${hub.usedBy}, imports ${hub.imports}`} className="side-file" aria-current={hub.path === selected?.path || undefined} onClick={() => setSelectedPath(hub.path)}><span>{fileName(hub.path)}</span><small>{hub.usedBy + hub.imports}</small></button>)}</div>}
-        <p className="privacy"><LockKeyhole size={16} aria-hidden="true" /><span>Files are read in this browser and never uploaded.</span></p>
+        <nav className="side-nav" aria-label="Views">{VIEWS.map(({ id, label, short, icon: Icon }) => <button key={id} className="nav-item" aria-label={label} aria-current={view === id ? 'page' : undefined} onClick={() => show(id)}><Icon size={18} aria-hidden="true" /><span className="nav-long">{label}</span><span className="nav-short">{short}</span>{counts[id] !== undefined && <small>{counts[id]}</small>}</button>)}</nav>
+        {hubs.length > 0 && <div className="side-files"><h2>Most connected</h2>{hubs.map((hub) => <button key={hub.path} title={`${hub.path}: used by ${hub.usedBy}, imports ${hub.imports}`} className="side-file" aria-current={hub.path === selected?.path || undefined} onClick={() => select(hub.path)}><span>{fileName(hub.path)}</span><small>{hub.usedBy + hub.imports}</small></button>)}</div>}
+        <p className="privacy">Your files stay in this browser. Nothing is uploaded.</p>
       </aside>
 
       <main className="content" id="content" tabIndex={-1}>
         <div className="page-heading">
-          <div className="aurora-layer" aria-hidden="true"><Aurora colorStops={['#b7e07a', '#5fa58f', '#7dbfd6']} amplitude={0.4} blend={0.7} speed={0.2} height={0.5} scale={1.1} glow={0.25} brightness={0.5} layers={1} opacity={0.5} dpr={1} mouseInteraction={false} paused={reduceMotion} /></div>
-          <div className="heading-copy"><h1>{view === 'overview' ? repo.name : current.label}</h1><p>{subtitleFor(view, repo)}</p></div>
-          {repo.source === 'local' && <button className="button" onClick={openSample}><Undo2 size={16} aria-hidden="true" />Back to sample</button>}
-          {view === 'overview' && <dl className="stats">
-            <Stat label="Files" value={repo.files.length} /><Stat label="Internal imports" value={repo.edges.length} /><Stat label="Routes" value={repo.routes.length} /><Stat label="Exports" value={repo.files.reduce((total, file) => total + file.symbols.length, 0)} /><Stat label="Test files" value={repo.tests.length} />
-          </dl>}
-          {view === 'overview' && <div className="heading-import"><button className="button button-primary" onClick={() => zipRef.current?.click()} disabled={busy}><FileArchive size={16} aria-hidden="true" />Import ZIP</button><button className="button" onClick={() => folderRef.current?.click()} disabled={busy}><FolderOpen size={16} aria-hidden="true" />Open project</button></div>}
+          <div className="heading-copy"><h1>{view === 'overview' ? repo.name : current.label}</h1><p>{subtitleFor(view, repo)}</p>{view === 'overview' && repo.source === 'demo' && <p>This is a small sample. Open your own project to map it.</p>}</div>
+          {repo.source === 'local' && <div className="project-actions">{directory && <button className="button" onClick={() => void rescan()} disabled={busy} title="Read the folder again after editing files">Rescan</button>}<button className="button" onClick={closeProject} disabled={busy} title="Close this project and delete the copy kept in this browser">Close project</button></div>}
+          {view === 'overview' && <div className="heading-import"><button className="button button-primary" onClick={() => zipRef.current?.click()} disabled={busy}><FileArchive size={16} aria-hidden="true" />Import ZIP</button><button className="button" onClick={() => void chooseFolder()} disabled={busy}><FolderOpen size={16} aria-hidden="true" />Open project</button></div>}
         </div>
         <div aria-live="polite">
           <AnimatePresence initial={false}>
@@ -169,26 +184,25 @@ export default function App() {
             {notice && <Feedback key="notice" error={notice.error}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss message"><X size={16} /></button></Feedback>}
           </AnimatePresence>
         </div>
-        {/* Enter-only on purpose: new content never waits for old content to animate out. */}
-        <motion.div key={`${view}:${repo.analyzedAt}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18, ease: 'easeOut' }}>
+        <div key={`${view}:${repo.analyzedAt}`}>
           {view === 'overview' && <Overview {...viewProps} />}
           {view === 'routes' && <RoutesView {...viewProps} />}
           {view === 'modules' && <ModulesView {...viewProps} />}
           {view === 'tests' && <TestsView {...viewProps} />}
           {view === 'checks' && <ChecksView {...viewProps} />}
-        </motion.div>
-        <p className="page-footer">{unresolved > 0 && <>{plural(unresolved, 'local import')} couldn’t be matched to a file{view === 'checks' ? '' : ' (see Checks)'}. </>}Built by reading source text, not running it, so treat this map as a starting point.</p>
+        </div>
+        <p className="page-footer">{unresolved > 0 && <>{plural(unresolved, 'local import')} couldn’t be matched to a file{view === 'checks' ? '' : ' (see Checks)'}. </>}RepoAtlas reads source text and doesn’t run it, so some links can be missing.</p>
       </main>
-      {dragging && <div className="drop-overlay"><FileArchive size={28} aria-hidden="true" /><strong>Drop a ZIP to map it</strong></div>}
+      {dragging && <div className="drop-overlay"><strong>Drop a project folder or ZIP to map it</strong></div>}
     </div>
-    <AnimatePresence>{searchOpen && <SearchDialog files={repo.files} onClose={closeSearch} onOpen={(path) => { setSelectedPath(path); show('overview'); closeSearch() }} />}</AnimatePresence>
+    <AnimatePresence>{searchOpen && <SearchDialog files={repo.files} onClose={closeSearch} onOpen={(path, target) => { closeSearch(); jump(path, target) }} />}</AnimatePresence>
   </MotionConfig>
 }
 
 function subtitleFor(view: View, repo: RepoModel) {
-  if (view === 'overview') return repo.source === 'demo' ? 'Sample workspace. Open your own project to map it.' : 'Local project'
-  return { routes: `Where ${repo.name} starts, and the file behind each route.`, modules: `Every mapped file in ${repo.name}, with what it exports and connects to.`, tests: `Test files and package commands in ${repo.name}.`, checks: `Loops, broken imports, and loose files in ${repo.name}.` }[view]
+  if (view !== 'overview') return repo.name
+  const exported = repo.files.reduce((total, file) => total + file.symbols.length, 0)
+  return [plural(repo.files.length, 'file'), plural(repo.edges.length, 'internal import'), plural(repo.routes.length, 'route'), plural(exported, 'export'), plural(repo.tests.length, 'test file')].join(', ')
 }
 
-function Stat({ label, value }: { label: string; value: number }) { return <div><dt>{label}</dt><dd>{value.toLocaleString()}</dd></div> }
 function Feedback({ error, children }: { error?: boolean; children: ReactNode }) { return <motion.div className={`notice ${error ? 'notice-error' : ''}`} role={error ? 'alert' : undefined} initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.16 }}>{children}</motion.div> }

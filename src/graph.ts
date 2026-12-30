@@ -3,7 +3,9 @@ import type { RepoModel } from './analyzer'
 /** `hop` for files with no direct link to the selected one, used by the whole-project map. */
 export const UNRELATED = 99
 /** Negative hops import the selected file; positive hops are imported by it. `layer` overrides where the node is drawn. */
-export type GraphNode = { path: string; hop: number; layer?: number }
+export type GraphNode = { path: string; hop: number; layer?: number; folder?: Folder }
+/** A folder drawn as one item. `path` is unique, and `files` lists what it holds, busiest first. */
+export type Folder = { path: string; name: string; files: string[] }
 export type GraphEdge = { from: string; to: string }
 export type Neighbourhood = { nodes: GraphNode[]; edges: GraphEdge[]; hiddenCount: number }
 
@@ -91,16 +93,8 @@ export function furthestFrom(repo: RepoModel, start: string) {
 
 const MAX_LAYERS = 7
 
-/** Every linked file, layered so that importers come before the files they import. */
-export function wholeProject(repo: RepoModel, selected: string, limit: number): Neighbourhood {
-  const outgoing = new Map<string, string[]>()
-  const imported = new Set<string>()
-  const linked = new Set<string>()
-  for (const { from, to } of repo.edges) { const list = outgoing.get(from); if (list) list.push(to); else outgoing.set(from, [to]); imported.add(to); linked.add(from).add(to) }
-
-  const ranked = mostConnected(repo, Infinity).map((item) => item.path)
-  const known = new Set(ranked)
-  for (const path of linked) if (!known.has(path)) ranked.push(path)
+/** Gives each item in `ranked` a column, so that importers come before what they import. */
+function layersOf(ranked: string[], outgoing: Map<string, string[]>, imported: Set<string>) {
   // Depth-first order puts importers before what they import. Files only reachable through a cycle start last.
   const seen = new Set<string>()
   const finished: string[] = []
@@ -126,7 +120,20 @@ export function wholeProject(repo: RepoModel, selected: string, limit: number): 
   }
   // Deep projects share layers rather than stretching past the screen.
   if (deepest >= MAX_LAYERS) for (const [path, layer] of layers) layers.set(path, Math.floor((layer * MAX_LAYERS) / (deepest + 1)))
+  return layers
+}
 
+/** Every linked file, layered so that importers come before the files they import. */
+export function wholeProject(repo: RepoModel, selected: string, limit: number): Neighbourhood {
+  const outgoing = new Map<string, string[]>()
+  const imported = new Set<string>()
+  const linked = new Set<string>()
+  for (const { from, to } of repo.edges) { const list = outgoing.get(from); if (list) list.push(to); else outgoing.set(from, [to]); imported.add(to); linked.add(from).add(to) }
+
+  const ranked = mostConnected(repo, Infinity).map((item) => item.path)
+  const known = new Set(ranked)
+  for (const path of linked) if (!known.has(path)) ranked.push(path)
+  const layers = layersOf(ranked, outgoing, imported)
   const usedBy = new Set(repo.edges.filter((edge) => edge.to === selected).map((edge) => edge.from))
   const imports = new Set(outgoing.get(selected))
   const hop = (path: string) => imports.has(path) ? 1 : usedBy.has(path) ? -1 : UNRELATED
@@ -138,10 +145,67 @@ export function wholeProject(repo: RepoModel, selected: string, limit: number): 
   return { nodes, edges: repo.edges.filter((edge) => visible.has(edge.from) && visible.has(edge.to)), hiddenCount: repo.files.length - nodes.length }
 }
 
-/** Groups of files that import each other in a loop, each with one concrete loop to follow. */
+/** Splits the project into at most `limit` folders, opening the fullest ones first. Tests are left in place. */
+export function foldersOf(repo: RepoModel, limit: number): Folder[] {
+  const linked = new Set(repo.edges.flatMap((edge) => [edge.from, edge.to]))
+  const rank = new Map(mostConnected(repo, Infinity).map((item, index) => [item.path, index]))
+  // An `own` group holds the files directly inside a folder, and cannot be opened further.
+  type Group = { dir: string; own: boolean; files: string[] }
+  let groups: Group[] = [{ dir: '', own: false, files: repo.files.map((file) => file.path).filter((path) => linked.has(path)) }]
+  const closed = new Set<Group>()
+  for (;;) {
+    const next = groups.filter((group) => !group.own && !closed.has(group)).sort((a, b) => b.files.length - a.files.length)[0]
+    if (!next) break
+    const parts = new Map<string, Group>()
+    for (const path of next.files) {
+      const rest = path.slice(next.dir ? next.dir.length + 1 : 0)
+      const slash = rest.indexOf('/')
+      const own = slash < 0
+      const dir = own ? next.dir : `${next.dir ? `${next.dir}/` : ''}${rest.slice(0, slash)}`
+      const key = own ? '' : dir
+      const part = parts.get(key)
+      if (part) part.files.push(path); else parts.set(key, { dir, own, files: [path] })
+    }
+    if (groups.length - 1 + parts.size > limit) closed.add(next)
+    else groups = groups.flatMap((group) => group === next ? [...parts.values()] : [group])
+  }
+  // The last part of a path says the most, so the parent is only added to tell two folders apart.
+  const last = (dir: string) => dir.split('/').pop()!
+  const shared = (dir: string) => groups.filter((group) => last(group.dir) === last(dir)).length > 1
+  return groups.filter((group) => group.files.length).map(({ dir, files }) => ({
+    path: `${dir}/`,
+    name: dir ? shared(dir) ? dir.split('/').slice(-2).join('/') : last(dir) : 'top level',
+    files: files.sort((a, b) => (rank.get(a) ?? Infinity) - (rank.get(b) ?? Infinity) || a.localeCompare(b)),
+  }))
+}
+
+/** The project as folders, with a link wherever a file in one imports a file in another. */
+export function folderGraph(repo: RepoModel, selected: string, limit: number): Neighbourhood {
+  const folders = foldersOf(repo, limit)
+  const owner = new Map(folders.flatMap((folder) => folder.files.map((file) => [file, folder.path] as const)))
+  const outgoing = new Map<string, string[]>()
+  const imported = new Set<string>()
+  const edges = new Map<string, GraphEdge>()
+  for (const edge of repo.edges) {
+    const from = owner.get(edge.from)!, to = owner.get(edge.to)!
+    if (from === to || edges.has(`${from}|${to}`)) continue
+    edges.set(`${from}|${to}`, { from, to })
+    const list = outgoing.get(from)
+    if (list) list.push(to); else outgoing.set(from, [to])
+    imported.add(to)
+  }
+  const ranked = [...folders].sort((a, b) => b.files.length - a.files.length).map((folder) => folder.path)
+  const layers = layersOf(ranked, outgoing, imported)
+  const current = owner.get(selected) ?? ranked[0]
+  const hop = (path: string) => path === current ? 0 : edges.has(`${current}|${path}`) ? 1 : edges.has(`${path}|${current}`) ? -1 : UNRELATED
+  const nodes = folders.map((folder) => ({ path: folder.path, hop: hop(folder.path), layer: layers.get(folder.path), folder })).sort((a, b) => Math.abs(a.hop) - Math.abs(b.hop) || a.path.localeCompare(b.path))
+  return { nodes, edges: [...edges.values()], hiddenCount: repo.files.length - owner.size }
+}
+
+/** Groups of files that import each other in a loop, each with one concrete loop to follow. Type-only imports vanish when compiled, so they are left out. */
 export function importCycles(repo: RepoModel) {
   const adjacency = new Map<string, string[]>()
-  for (const { from, to } of repo.edges) { const list = adjacency.get(from); if (list) list.push(to); else adjacency.set(from, [to]) }
+  for (const { from, to, typeOnly } of repo.edges) if (!typeOnly) { const list = adjacency.get(from); if (list) list.push(to); else adjacency.set(from, [to]) }
   const order = new Map<string, number>()
   const low = new Map<string, number>()
   const stack: string[] = []
@@ -189,7 +253,7 @@ export function importCycles(repo: RepoModel) {
 
 /** Code that no mapped file imports, leaving out files that tools and frameworks load by name. */
 export function unimportedFiles(repo: RepoModel) {
-  const reached = new Set([...repo.edges.map((edge) => edge.to), ...repo.entrypoints, ...repo.tests, ...repo.routes.map((route) => route.file)])
+  const reached = new Set([...repo.edges.map((edge) => edge.to), ...repo.entrypoints, ...repo.loaded, ...repo.tests, ...repo.routes.map((route) => route.file)])
   const byConvention = /\.d\.[cm]?ts$|\.config\.[cm]?[jt]s$|\.(stories|setup|mock|bench)\.|(^|\/)(scripts?|bin|e2e|cypress|__mocks__|\.[^/]+)\/|(^|\/)(layout|template|loading|error|not-found|global-error|default|middleware|proxy|instrumentation|instrumentation-client|sitemap|robots|manifest|opengraph-image|icon|_app|_document|_error|sw|service-worker)\.[cm]?[jt]sx?$/i
-  return repo.files.filter((file) => /\.([cm]?[jt]s|[jt]sx)$/i.test(file.path) && !reached.has(file.path) && !byConvention.test(file.path)).map((file) => file.path)
+  return repo.files.filter((file) => /\.([cm]?[jt]s|[jt]sx|vue|svelte|astro)$/i.test(file.path) && !reached.has(file.path) && !byConvention.test(file.path)).map((file) => file.path)
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { analyzeRepository, maskSource } from '../src/analyzer.ts'
-import { furthestFrom, importCycles, mostConnected, neighbourhood, startingFile, tracePath, unimportedFiles, wholeProject } from '../src/graph.ts'
+import { folderGraph, foldersOf, furthestFrom, importCycles, mostConnected, neighbourhood, startingFile, tracePath, unimportedFiles, wholeProject } from '../src/graph.ts'
 
 const analyze = (files: Record<string, string>) => analyzeRepository(Object.entries(files).map(([path, content]) => ({ path, content })), 'fixture')
 const links = (files: Record<string, string>) => analyze(files).edges.map((edge) => `${edge.from} > ${edge.to}`)
@@ -116,4 +116,79 @@ test('whole-project map layers files, keeps the selection, and stays within its 
   assert.deepEqual([layers['a.ts'], layers['b.ts'], layers['c.ts']], [[0, -1], [1, 0], [2, 1]])
   assert.ok('p.ts' in layers && 'q.ts' in layers && !('alone.ts' in layers))
   assert.equal(wholeProject(repo, 'alone.ts', 2).nodes.length, 3)
+})
+
+const broken = (files: Record<string, string>) => analyze(files).files.flatMap((file) => file.unresolved)
+const kinds = (files: Record<string, string>) => analyze(files).routes.map((route) => `${route.kind} ${route.path}`)
+
+test('reads imports in Vue, Svelte, Astro and MDX files, and only from their code', () => {
+  assert.deepEqual(links({ 'A.vue': `<template><p>Don't import './no'</p></template>\n<!-- <script>import './no'</script> -->\n<script setup lang="ts" generic="T">\nimport B from './B.svelte'\nexport const x = 1\n</script>\n<style lang="scss" scoped>@use './v';</style>`, 'B.svelte': `<script context="module">import './c'</script>\n<script>\nimport './d'\n</script>`, 'c.ts': '', 'd.ts': '', 'no.ts': '', '_v.scss': '' }), ['A.vue > B.svelte', 'A.vue > _v.scss', 'B.svelte > c.ts', 'B.svelte > d.ts'])
+  assert.deepEqual(links({ 'p.astro': `---\nimport './a'\n---\n<p>import './no'</p><script>import './b'</script>`, 'a.ts': '', 'b.ts': '', 'no.ts': '', 'q.mdx': `import A from './a'\n\nText import './no'\n\n\`\`\`js\nimport './no'\n\`\`\`` }), ['p.astro > a.ts', 'p.astro > b.ts', 'q.mdx > a.ts'])
+  assert.equal(analyze({ 'A.vue': '<template>\n</template>\n<script>\nexport const x = 1\n</script>' }).files[0].symbols[0].line, 4)
+})
+
+test('follows scripts and styles from HTML pages, and treats them as entry points', () => {
+  const repo = analyze({ 'index.html': `<link rel="stylesheet" href="css/a.css"><link rel="icon" href="x.svg"><script type="module" src="/js/boot.js"></script><script src="https://cdn.dev/x.js"></script><script src="bundle.js"></script>`, 'css/a.css': '', 'js/boot.js': '' })
+  assert.deepEqual(repo.edges.map((edge) => edge.to), ['js/boot.js', 'css/a.css'])
+  assert.deepEqual(repo.entrypoints, ['js/boot.js'])
+  assert.deepEqual(repo.files.flatMap((file) => file.unresolved), [])
+})
+
+test('reads aliases from bundler configs, package imports and common conventions', () => {
+  const config = `export default { resolve: { alias: { '@app': path.resolve(__dirname, './src'), api: fileURLToPath(new URL('./server/api', import.meta.url)), vue: 'vue/dist/vue.js' } } }`
+  assert.deepEqual(links({ 'vite.config.js': config, 'src/a.js': `import '@app/b'\nimport 'api'\nimport 'vue'`, 'src/b.js': '', 'server/api/index.js': '' }), ['src/a.js > src/b.js', 'src/a.js > server/api/index.js'])
+  assert.deepEqual(broken({ 'vite.config.js': config, 'src/a.js': `import '@app/gone'\nimport 'vue'\nimport 'react'` }), ['@app/gone'])
+  assert.deepEqual(links({ 'vite.config.ts': `alias: [{ find: '~x', replacement: path.join(root, 'src', 'x') }]`, 'main.ts': `import '~x/y'`, 'src/x/y.ts': '' }), ['main.ts > src/x/y.ts'])
+  assert.deepEqual(links({ 'package.json': '{"imports":{"#db":{"node":"./dist/db.js"},"#lib/*":"./lib/*.js"}}', 'main.ts': `import '#db'\nimport '#lib/a'`, 'src/db.ts': '', 'lib/a.ts': '' }), ['main.ts > src/db.ts', 'main.ts > lib/a.ts'])
+  assert.deepEqual(links({ 'src/main.js': `import '@/a'\nimport '$lib/b'\nimport '@/not-installed'`, 'src/a.js': '', 'src/lib/b.js': '' }), ['src/main.js > src/a.js', 'src/main.js > src/lib/b.js'])
+})
+
+test('follows the exports map of a workspace package to its source', () => {
+  assert.deepEqual(links({ 'packages/ui/package.json': '{"name":"ui","exports":{".":{"types":"./dist/main.d.ts","import":"./dist/main.js"},"./*":"./dist/parts/*.js"}}', 'packages/ui/src/main.ts': '', 'packages/ui/src/parts/x.ts': '', 'web/a.ts': `import 'ui'\nimport 'ui/x'` }), ['web/a.ts > packages/ui/src/main.ts', 'web/a.ts > packages/ui/src/parts/x.ts'])
+})
+
+test('follows workers and import.meta.glob', () => {
+  assert.deepEqual(links({ 'a.ts': `new Worker(new URL('./w.ts', import.meta.url))\nnew URL('./', import.meta.url)\nimport.meta.glob<Page>('./pages/**/*.{ts,tsx}')`, 'w.ts': '', 'pages/x.tsx': '', 'pages/deep/y.ts': '', 'pages/z.css': '' }).sort(), ['a.ts > pages/deep/y.ts', 'a.ts > pages/x.tsx', 'a.ts > w.ts'])
+  assert.deepEqual(broken({ 'a.ts': `new URL('./img', import.meta.url)` }), [])
+})
+
+test('type-only imports do not make a cycle, mixed ones do', () => {
+  assert.equal(importCycles(analyze({ 'a.ts': `import type { B } from './b'\nimport { type C, type D } from './b'`, 'b.ts': `import './a'` })).length, 0)
+  assert.equal(importCycles(analyze({ 'a.ts': `import type { B } from './b'\nimport { b } from './b'`, 'b.ts': `import './a'` })).length, 1)
+  assert.equal(importCycles(analyze({ 'a.ts': `import type from './b'`, 'b.ts': `import { type A, a } from './a'` })).length, 1)
+})
+
+test('finds routes in other frameworks', () => {
+  assert.deepEqual(kinds({ 'package.json': '{"devDependencies":{"@sveltejs/kit":"2"}}', 'src/routes/+page.svelte': '', 'src/routes/(app)/blog/[slug]/+page.svelte': '', 'src/routes/blog/+page.server.ts': '', 'src/routes/api/x/+server.ts': '' }), ['SvelteKit /', 'SvelteKit endpoint /api/x', 'SvelteKit /blog/[slug]'])
+  assert.deepEqual(kinds({ 'package.json': '{"dependencies":{"nuxt":"3"}}', 'pages/index.vue': '', 'pages/u/[id].vue': '', 'server/api/hi.get.ts': '' }), ['Nuxt /', 'Nuxt endpoint /api/hi', 'Nuxt /u/[id]'])
+  assert.deepEqual(kinds({ 'package.json': '{"dependencies":{"astro":"5"}}', 'src/pages/index.astro': '', 'src/pages/post.md': '', 'src/pages/_x.astro': '' }), ['Astro /', 'Astro /post'])
+  assert.deepEqual(kinds({ 'r.ts': `import { createRouter } from 'vue-router'\nimport Home from './Home.vue'\ncreateRouter({ routes: [{ path: '/', component: Home, children: [{ path: 'x', component: () => import('./X.vue') }] }] })`, 'Home.vue': '', 'X.vue': '' }), ['Vue Router /', 'Vue Router /x'])
+  assert.deepEqual(kinds({ 's.js': `const express = require('express')\napp.get('/users', a)\nrouter.post('/users', b)\nmap.get('/no')` }), ['GET endpoint /users', 'POST endpoint /users'])
+  assert.deepEqual(kinds({ 'c.js': `import axios from 'axios'\nserver.get('/users')` }), [])
+})
+
+test('files named in manifests and configs, or loaded by a framework, are not called unused', () => {
+  assert.deepEqual(unimportedFiles(analyze({ 'package.json': '{"bin":{"x":"./dist/run.js"},"scripts":{"seed":"tsx db/seed.ts"},"dependencies":{"nuxt":"3"}}', 'dist2/x.ts': '', 'db/seed.ts': '', 'vitest.config.ts': `setupFiles: ['./setup-dom.ts']`, 'setup-dom.ts': '', 'components/A.vue': '', 'loose.vue': '' })), ['dist2/x.ts', 'loose.vue'])
+})
+
+test('groups a project into a limited number of folders', () => {
+  const files = Object.fromEntries(Array.from({ length: 60 }, (_, index) => [`src/${index % 3 ? `area${index % 5}` : 'ui/deep'}/f${index}.ts`, `import '../../src/main'\nimport './f${(index + 15) % 60}'`]))
+  const repo = analyze({ ...files, 'src/main.ts': '', 'alone.ts': '' })
+  for (const limit of [1, 3, 8, 30]) {
+    const folders = foldersOf(repo, limit)
+    assert.ok(folders.length <= limit, `${folders.length} > ${limit}`)
+    assert.equal(folders.reduce((total, folder) => total + folder.files.length, 0), 61)
+    assert.equal(new Set(folders.map((folder) => folder.path)).size, folders.length)
+  }
+  const graph = folderGraph(repo, 'src/main.ts', 30)
+  assert.equal(graph.nodes[0].path, 'src/')
+  assert.equal(graph.nodes[0].hop, 0)
+  assert.equal(graph.hiddenCount, 1)
+  assert.ok(graph.edges.every((edge) => edge.from !== edge.to && graph.nodes.some((node) => node.path === edge.from) && graph.nodes.some((node) => node.path === edge.to)))
+})
+
+test('stays fast on awkward markup', () => {
+  const started = performance.now()
+  analyze({ 'a.html': '<script'.repeat(40_000), 'b.vue': '<script>'.repeat(40_000), 'c.html': '<!--'.repeat(60_000), 'd.svelte': '<style><link '.repeat(20_000), 'e.astro': '---\n'.repeat(50_000), 'vite.config.ts': 'alias: {'.repeat(3_000), 'f.ts': 'import.meta.glob<'.repeat(10_000), 'package.json': `"${'a/'.repeat(50_000)}"` })
+  assert.ok(performance.now() - started < 3000, `took ${Math.round(performance.now() - started)}ms`)
 })

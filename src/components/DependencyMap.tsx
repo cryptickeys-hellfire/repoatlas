@@ -1,8 +1,8 @@
 import { Component, lazy, Suspense, useMemo, useState, type ReactNode } from 'react'
-import { motion } from 'motion/react'
-import { ArrowDown, FileCode2 } from 'lucide-react'
+import { ArrowDown } from 'lucide-react'
 import type { RepoFile, RepoModel } from '../analyzer'
 import { fileName, folderName, neighbourhood, plural } from '../graph'
+import type { MapScope } from './ThreeGraph'
 import { PanelHeader } from './ui'
 
 const ThreeGraph = lazy(() => import('./ThreeGraph'))
@@ -21,17 +21,17 @@ class GraphBoundary extends Component<{ onError: () => void; children: ReactNode
 
 export function DependencyMap({ repo, selected, onSelect, onShowModule, onShowSource }: MapProps & { onShowModule: () => void; onShowSource: () => void }) {
   const [mode, setMode] = useState<'2d' | '3d'>(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches ? '2d' : '3d')
-  const [scope, setScope] = useState<'near' | 'all'>('near')
+  const [scope, setScope] = useState<MapScope>('near')
   const [unavailable, setUnavailable] = useState(false)
   const shown = unavailable ? '2d' : mode
   const usedBy = repo.edges.filter((edge) => edge.to === selected.path).length
   return <section className="panel map-panel" aria-label="Dependency map">
-    <PanelHeader title="Dependency map" action={<div className="map-switches">{shown === '3d' && <div className="segmented" role="group" aria-label="Map scope">{([['near', 'Nearby'], ['all', 'Whole project']] as const).map(([id, label]) => <button key={id} aria-pressed={scope === id} onClick={() => setScope(id)}>{scope === id && <motion.span layoutId="map-scope" className="segmented-thumb" transition={{ duration: 0.18 }} />}<span>{label}</span></button>)}</div>}<div className="segmented" role="group" aria-label="Map style">{(['2d', '3d'] as const).map((item) => <button key={item} aria-pressed={shown === item} disabled={item === '3d' && unavailable} onClick={() => setMode(item)}>{shown === item && <motion.span layoutId="map-mode" className="segmented-thumb" transition={{ duration: 0.18 }} />}<span>{item.toUpperCase()}</span></button>)}</div></div>} />
+    <PanelHeader title="Dependency map" action={<div className="map-switches">{shown === '3d' && <div className="segmented" role="group" aria-label="Map scope">{([['near', 'Nearby'], ['folders', 'Folders'], ['all', 'All files']] as const).map(([id, label]) => <button key={id} aria-pressed={scope === id} onClick={() => setScope(id)}>{label}</button>)}</div>}<div className="segmented" role="group" aria-label="Map style">{(['2d', '3d'] as const).map((item) => <button key={item} aria-pressed={shown === item} disabled={item === '3d' && unavailable} onClick={() => setMode(item)}>{item.toUpperCase()}</button>)}</div></div>} />
     {unavailable && <p className="map-note" role="status">3D needs WebGL, which isn’t available in this browser. Showing the 2D map.</p>}
     {shown === '3d'
       ? <GraphBoundary onError={() => setUnavailable(true)}><Suspense fallback={<div className="map-stage map-loading"><span className="spinner" />Loading 3D map</div>}><ThreeGraph repo={repo} selected={selected} onSelect={onSelect} scope={scope} onUnavailable={() => setUnavailable(true)} /></Suspense></GraphBoundary>
       : <FlatGraph repo={repo} selected={selected} onSelect={onSelect} onShowModule={onShowModule} />}
-    <div className="map-footer"><div className="map-selection"><code>{selected.path}</code><span><i className="key key-in" />Used by {plural(usedBy, 'file')}</span><span><i className="key key-out" />Imports {plural(selected.dependencies.length, 'file')}</span></div><button className="button" onClick={onShowSource}><FileCode2 size={16} aria-hidden="true" />View source</button></div>
+    <div className="map-footer"><div className="map-selection"><code>{selected.path}</code><span><i className="key key-in" />Used by {plural(usedBy, 'file')}</span><span><i className="key key-out" />Imports {plural(selected.dependencies.length, 'file')}</span></div><button className="button" onClick={onShowSource}>View source</button></div>
   </section>
 }
 
