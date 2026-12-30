@@ -2,13 +2,15 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { AnimatePresence, motion, MotionConfig } from 'motion/react'
 import '@fontsource-variable/overpass'
 import '@fontsource-variable/overpass-mono'
-import { Download, FileArchive, FolderOpen, Layers3, Map as MapIcon, Route, Search, Stethoscope, TestTube2, X } from 'lucide-react'
+import { Download, FileArchive, FolderGit2, FolderOpen, Layers3, Map as MapIcon, Route, Search, Stethoscope, TestTube2, X } from 'lucide-react'
 import { analyzeRepository, type RepoModel } from './analyzer'
 import { demoRepository } from './demo'
 import { fileName, importCycles, mostConnected, plural, startingFile, unimportedFiles } from './graph'
-import { directoryPicker, MAX_FILES, readDirectory, readDroppedFolder, readFileList, readZip, type Project } from './importer'
+import { directoryPicker, MAX_FILES, readDirectory, readDroppedFolder, readFileList, readGitHub, readZip, type Project } from './importer'
 import { forgetProject, rememberSelection, saveProject, savedSelection, type SavedProject } from './storage'
 import { playEntrance } from './entrance'
+import { unlinkedLanguages } from './languages'
+import GitHubDialog from './components/GitHubDialog'
 import SearchDialog from './components/SearchDialog'
 import { Drawing } from './components/ui'
 import { ChecksView, ModulesView, Overview, reveal, RoutesView, TestsView, type View } from './views'
@@ -32,6 +34,8 @@ export default function App({ saved }: { saved?: SavedProject }) {
   const [line, setLine] = useState<number>()
   const [searchOpen, setSearchOpen] = useState(false)
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
+  const [githubOpen, setGithubOpen] = useState(false)
+  const [progress, setProgress] = useState('')
   const [busy, setBusy] = useState(false)
   const [dragging, setDragging] = useState(false)
   const folderRef = useRef<HTMLInputElement>(null)
@@ -42,6 +46,7 @@ export default function App({ saved }: { saved?: SavedProject }) {
   const hubs = useMemo(() => mostConnected(repo, 5), [repo])
   const issues = useMemo(() => importCycles(repo).length + unimportedFiles(repo).length + repo.files.reduce((total, file) => total + file.unresolved.length, 0), [repo])
   const unresolved = useMemo(() => repo.files.reduce((total, file) => total + file.unresolved.length, 0), [repo])
+  const unlinked = useMemo(() => unlinkedLanguages(repo.files.map((file) => file.path)), [repo])
   const selected = repo.files.find((file) => file.path === selectedPath) ?? repo.files[0]
 
   useEffect(() => {
@@ -74,28 +79,30 @@ export default function App({ saved }: { saved?: SavedProject }) {
     try {
       const project = await read()
       const next = analyzeRepository(project.files, project.name, 'local')
-      if (!next.files.length) throw new Error('No supported source files found. RepoAtlas maps JavaScript and TypeScript projects.')
+      if (!next.files.length) throw new Error('There are no files to map there.')
       const kept = await saveProject({ name: project.name, files: project.files, directory: source })
       setDirectory(source)
-      const skipped = project.skipped ? ` Left out ${plural(project.skipped, 'document and data file')} to stay within ${MAX_FILES.toLocaleString()}.` : ''
+      const skipped = project.skipped ? ` Left out ${plural(project.skipped, 'document, image and data file')} to stay within ${MAX_FILES.toLocaleString()}.` : ''
+      const unread = `${project.unreadable ? ` ${plural(project.unreadable, 'file')} couldn’t be read.` : ''}${project.partial ? ' GitHub only listed part of this very large repository.' : ''}`
       if (rescan) {
         const before = new Map(repo.files.map((file) => [file.path, file.content]))
         const changed = next.files.filter((file) => before.get(file.path) !== file.content).length + repo.files.filter((file) => !next.files.some((item) => item.path === file.path)).length
         setRepo(next)
         if (!next.files.some((file) => file.path === selectedPath)) select(startingFile(next))
-        setNotice({ text: `${changed ? `Rescanned ${project.name}. ${plural(changed, 'file')} changed.` : `Rescanned ${project.name}. Nothing has changed.`}${skipped}` })
+        setNotice({ text: `${changed ? `Rescanned ${project.name}. ${plural(changed, 'file')} changed.` : `Rescanned ${project.name}. Nothing has changed.`}${skipped}${unread}` })
       } else {
         openRepository(next)
-        setNotice({ text: `Mapped ${plural(next.files.length, 'file')} from ${project.name}. ${kept ? 'It stays open after a refresh.' : 'The browser had no room to keep it, so a refresh will close it.'}${skipped}` })
+        setNotice({ text: `Mapped ${plural(next.files.length, 'file')} from ${project.name}. ${kept ? 'It stays open after a refresh.' : 'The browser had no room to keep it, so a refresh will close it.'}${skipped}${unread}` })
       }
     } catch (error) {
       setNotice({ text: error instanceof Error && error.message ? error.message : 'Could not open that project. Try a smaller ZIP or source folder.', error: true })
-    } finally { setBusy(false) }
+    } finally { setBusy(false); setProgress('') }
   }
 
   async function chooseFolder() {
     const picker = directoryPicker()
-    if (!picker) { folderRef.current?.click(); return }
+    // Some browsers can only ask about "uploading" the folder, which sounds worse than it is.
+    if (!picker) { setNotice({ text: 'Your browser may ask to “upload” the folder. The files stay on this computer. Dropping the folder onto this page skips that question.' }); folderRef.current?.click(); return }
     let chosen: FileSystemDirectoryHandle
     try { chosen = await picker({ mode: 'read' }) } catch (error) {
       // Closing the picker is not an error. Some embedded pages block it, and the older input still works there.
@@ -166,7 +173,8 @@ export default function App({ saved }: { saved?: SavedProject }) {
         <div className="top-actions">
           <button className="button button-quiet" onClick={exportReport} title="Export map as Markdown"><Download size={16} aria-hidden="true" /><span>Export map</span></button>
           <button className="button top-import" onClick={() => zipRef.current?.click()} disabled={busy} title="Import a ZIP archive"><FileArchive size={16} aria-hidden="true" /><span>Import ZIP</span></button>
-          <button className="button button-primary top-import" onClick={() => void chooseFolder()} disabled={busy} title="Open a local folder"><FolderOpen size={16} aria-hidden="true" /><span>Open project</span></button>
+          <button className="button top-import" onClick={() => void chooseFolder()} disabled={busy} title="Open a local folder"><FolderOpen size={16} aria-hidden="true" /><span>Open project</span></button>
+          <button className="button button-primary top-import" onClick={(event) => { returnFocus.current = event.currentTarget; setGithubOpen(true) }} disabled={busy} title="Map a public GitHub repository"><FolderGit2 size={16} aria-hidden="true" /><span>From GitHub</span></button>
         </div>
       </header>
 
@@ -178,13 +186,13 @@ export default function App({ saved }: { saved?: SavedProject }) {
 
       <main className="content" id="content" tabIndex={-1}>
         <div className="page-heading">
-          <div className="heading-copy"><h1 key={`${view}:${repo.name}`}><span>{view === 'overview' ? repo.name : current.label}</span></h1><p>{subtitleFor(view, repo)}</p>{view === 'overview' && repo.source === 'demo' && <p>This is a small sample. Open your own project to map it.</p>}</div>
+          <div className="heading-copy"><h1 key={`${view}:${repo.name}`}><span>{view === 'overview' ? repo.name : current.label}</span></h1><p>{subtitleFor(view, repo)}</p>{view === 'overview' && repo.source === 'demo' && <p>This is a small sample. Map a GitHub repository or open your own project.</p>}{view === 'overview' && unlinked.length > 0 && <p>{unlinked.length > 2 ? `${unlinked.slice(0, 2).join(', ')} and ${unlinked.length - 2} other languages` : unlinked.join(' and ')} files are listed, but RepoAtlas can’t follow their links yet.</p>}</div>
           {repo.source === 'local' && <div className="project-actions">{directory && <button className="button" onClick={() => void rescan()} disabled={busy} title="Read the folder again after editing files">Rescan</button>}<button className="button" onClick={closeProject} disabled={busy} title="Close this project and delete the copy kept in this browser">Close project</button></div>}
-          {view === 'overview' && <div className="heading-import"><button className="button button-primary" onClick={() => zipRef.current?.click()} disabled={busy}><FileArchive size={16} aria-hidden="true" />Import ZIP</button><button className="button" onClick={() => void chooseFolder()} disabled={busy}><FolderOpen size={16} aria-hidden="true" />Open project</button></div>}
+          {view === 'overview' && <div className="heading-import"><button className="button button-primary" onClick={(event) => { returnFocus.current = event.currentTarget; setGithubOpen(true) }} disabled={busy}><FolderGit2 size={16} aria-hidden="true" />From GitHub</button><button className="button" onClick={() => zipRef.current?.click()} disabled={busy}><FileArchive size={16} aria-hidden="true" />Import ZIP</button><button className="button" onClick={() => void chooseFolder()} disabled={busy}><FolderOpen size={16} aria-hidden="true" />Open project</button></div>}
         </div>
         <div aria-live="polite">
           <AnimatePresence initial={false}>
-            {busy && <Feedback key="busy"><Drawing />Reading files and mapping imports</Feedback>}
+            {busy && <Feedback key="busy"><Drawing />{progress || 'Reading files and mapping imports'}</Feedback>}
             {notice && <Feedback key="notice" error={notice.error}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss message"><X size={16} /></button></Feedback>}
           </AnimatePresence>
         </div>
@@ -199,6 +207,7 @@ export default function App({ saved }: { saved?: SavedProject }) {
       </main>
       {dragging && <div className="drop-overlay"><strong>Drop a project folder or ZIP to map it</strong></div>}
     </div>
+    {githubOpen && <GitHubDialog onClose={() => { setGithubOpen(false); requestAnimationFrame(() => returnFocus.current?.focus()) }} onOpen={(link) => { setGithubOpen(false); void load(() => readGitHub(link, (done, total) => setProgress(`Getting ${done.toLocaleString()} of ${total.toLocaleString()} files from GitHub`))) }} />}
     <AnimatePresence>{searchOpen && <SearchDialog files={repo.files} onClose={closeSearch} onOpen={(path, target) => { closeSearch(); jump(path, target) }} />}</AnimatePresence>
   </MotionConfig>
 }

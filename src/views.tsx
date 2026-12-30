@@ -103,7 +103,7 @@ export function RoutesView({ repo, selected, onSelect, onView }: ViewProps) {
   </div>
 }
 
-const GROUPS: [role: string, label: string][] = [['Route', 'Routes'], ['Page', 'HTML pages'], ['Component', 'Components'], ['Hook', 'Hooks'], ['Service', 'Services'], ['Types', 'Types'], ['Test', 'Tests'], ['Config', 'Config'], ['Docs', 'Docs'], ['Styles', 'Styles'], ['Module', 'Other modules']]
+const GROUPS: [role: string, label: string][] = [['Route', 'Routes'], ['Page', 'HTML pages'], ['Component', 'Components'], ['Hook', 'Hooks'], ['Service', 'Services'], ['Types', 'Types'], ['Test', 'Tests'], ['Config', 'Config'], ['Docs', 'Docs'], ['Styles', 'Styles'], ['Module', 'Other code'], ['Media', 'Images and media'], ['Other', 'Other files']]
 
 export function ModulesView({ repo, selected, onSelect, onView, onJump }: ViewProps) {
   const pick = useCallback((path: string) => { onSelect(path); reveal('module-detail') }, [onSelect])
@@ -120,7 +120,7 @@ function ModuleDetail({ file, repo, onSelect, onView, onJump }: { file: RepoFile
   const connections = (paths: string[], empty: string) => paths.length ? <div className="rows">{paths.map((path) => <button className="row" key={path} title={path} onClick={() => onSelect(path)}><FileLabel path={path} /></button>)}</div> : <p className="detail-empty">{empty}</p>
   return <>
     <PanelHeader title={fileName(file.path)} meta={file.role} action={<OpenInMap onView={onView} />} />
-    <div className="source-path"><code>{file.path}</code><span>{plural(file.lines, 'line')}</span></div>
+    <div className="source-path"><code>{file.path}</code>{!file.note && <span>{plural(file.lines, 'line')}</span>}</div>
     <DetailGroup title="Exports" count={file.symbols.length}>{file.symbols.length ? <ul className="symbols">{file.symbols.map((symbol) => <li key={`${symbol.name}:${symbol.line}`}><code>{symbol.name}</code><span>{symbol.kind}</span><button className="link-button" onClick={() => onJump(file.path, symbol.line)} aria-label={`Show ${symbol.name} in the source, line ${symbol.line}`}>line {symbol.line}</button></li>)}</ul> : <p className="detail-empty">No named exports detected.</p>}</DetailGroup>
     <DetailGroup title="Used by" count={consumers.length} tone="in">{connections(consumers, 'No local file imports this module.')}</DetailGroup>
     <DetailGroup title="Imports" count={file.dependencies.length} tone="out">{connections(file.dependencies, 'No local imports found.')}</DetailGroup>
@@ -133,10 +133,10 @@ function DetailGroup({ title, count, tone, children }: { title: string; count: n
 export function TestsView({ repo, selected, onSelect, onView }: ViewProps) {
   const pick = (path: string) => { onSelect(path); reveal('tests-source') }
   const testFiles = repo.files.filter((file) => repo.tests.includes(file.path))
-  const pairFor = (path: string) => { const base = path.replace(/\.(test|spec)\.[^.]+$/i, '').replace(/__tests__\//, '').replace(/\.[jt]sx?$/, ''); return repo.files.find((file) => file.path.replace(/\.[^./]+$/, '') === base && !repo.tests.includes(file.path)) }
+  const pairFor = (path: string) => { const base = path.replace(/\.(test|spec)\.[^.]+$/i, '').replace(/(_test|_spec|Tests?)(\.\w+)$/, '').replace(/(^|\/)test_([^/]+)\.py$/, '$1$2').replace(/__tests__\//, '').replace(/\.[jt]sx?$/, ''); return repo.files.find((file) => file.path.replace(/\.[^./]+$/, '') === base && !repo.tests.includes(file.path)) }
   return <div className="grid grid-detail"><div className="stack">
     <section className="panel" aria-label="Test files"><PanelHeader title="Test files" meta={String(testFiles.length)} />
-      {testFiles.length ? <div className="rows">{testFiles.map((file) => { const pair = pairFor(file.path); return <button className="row" key={file.path} aria-current={file.path === selected?.path || undefined} onClick={() => pick(file.path)}><FileLabel path={file.path} />{pair && <span className="row-meta">next to {fileName(pair.path)}</span>}</button> })}</div> : <EmptyState title="No test files found" text="RepoAtlas looks for .test. and .spec. files, and code in test, tests, or __tests__ folders." />}
+      {testFiles.length ? <div className="rows">{testFiles.map((file) => { const pair = pairFor(file.path); return <button className="row" key={file.path} aria-current={file.path === selected?.path || undefined} onClick={() => pick(file.path)}><FileLabel path={file.path} />{pair && <span className="row-meta">next to {fileName(pair.path)}</span>}</button> })}</div> : <EmptyState title="No test files found" text="RepoAtlas looks for the usual test file names in each language, and code in test folders." />}
     </section>
     <section className="panel" aria-label="Package scripts"><PanelHeader title="Package scripts" meta={String(repo.scripts.length)} />
       {repo.scripts.length ? <><dl className="scripts">{repo.scripts.map((script) => <div key={script.name}><dt>{script.name}</dt><dd><code>{script.command}</code></dd></div>)}</dl><p className="panel-note">Read from package.json. RepoAtlas never runs these commands or your tests.</p></> : <EmptyState title="No scripts found" text="Scripts from package.json appear here." />}
@@ -154,7 +154,7 @@ export function ChecksView({ repo, selected, onSelect, onView }: ViewProps) {
   const clear = (title: string, text: string) => <EmptyState title={title} text={text} />
   return <div className="grid grid-detail"><div className="stack">
     <section className="panel" aria-label="Import cycles"><PanelHeader title="Import cycles" meta={String(cycles.length)} />
-      {cycles.length ? <><p className="panel-intro">These files import each other in a loop, which can cause load-order bugs. Imports marked as types are left out, because they disappear when the code is built.</p><ul className="checks">{cycles.slice(0, 50).map((cycle) => <li key={cycle.loop.join()}>{cycle.loop.map((path) => <span key={path} className="cycle-step">{chip(path)}<ArrowRight size={14} aria-hidden="true" /></span>)}<span className="row-meta">back to {fileName(cycle.loop[0])}</span>{cycle.files > cycle.loop.length && <p>{plural(cycle.files, 'file')} are tangled together here. This is one loop through them.</p>}</li>)}</ul></> : clear('No import cycles', 'No group of mapped files imports itself in a loop.')}
+      {cycles.length ? <><p className="panel-intro">These files import each other in a loop, which can cause load-order bugs. Languages where loops are harmless, such as Rust and Java, are left out.</p><ul className="checks">{cycles.slice(0, 50).map((cycle) => <li key={cycle.loop.join()}>{cycle.loop.map((path) => <span key={path} className="cycle-step">{chip(path)}<ArrowRight size={14} aria-hidden="true" /></span>)}<span className="row-meta">back to {fileName(cycle.loop[0])}</span>{cycle.files > cycle.loop.length && <p>{plural(cycle.files, 'file')} are tangled together here. This is one loop through them.</p>}</li>)}</ul></> : clear('No import cycles', 'No group of mapped files imports itself in a loop.')}
     </section>
     <section className="panel" aria-label="Broken imports"><PanelHeader title="Imports not found" meta={String(broken.reduce((total, file) => total + file.unresolved.length, 0))} />
       {broken.length ? <><p className="panel-intro">These look local but match no mapped file. The file may be missing, generated, or reached through an alias RepoAtlas can’t read.</p><ul className="checks">{broken.slice(0, 100).map((file) => <li key={file.path}>{chip(file.path)}<ArrowRight size={14} aria-hidden="true" />{file.unresolved.map((item) => <code key={item}>{item}</code>)}</li>)}</ul></> : clear('Every local import was found', 'All imports that look local match a mapped file.')}

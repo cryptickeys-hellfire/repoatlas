@@ -28,7 +28,7 @@ class GraphBoundary extends Component<{ onError: () => void; children: ReactNode
 
 export function DependencyMap({ repo, selected, onSelect, onShowModule, onShowSource }: MapProps & { onShowModule: () => void; onShowSource: () => void }) {
   const [mode, setMode] = useState<'2d' | '3d'>(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches ? '2d' : '3d')
-  const [scope, setScope] = useState<MapScope>('near')
+  const [scope, setScope] = useState<MapScope>(repo.edges.length ? 'near' : 'folders')
   const [unavailable, setUnavailable] = useState(false)
   const shown = unavailable ? '2d' : mode
   const usedBy = repo.edges.filter((edge) => edge.to === selected.path).length

@@ -1,3 +1,5 @@
+import { createLanguageReader, languageOf } from './languages.ts'
+
 export type RepoFile = {
   path: string
   content: string
@@ -8,6 +10,8 @@ export type RepoFile = {
   unresolved: string[]
   symbols: { name: string; line: number; kind: string }[]
   role: string
+  /** Set when the file is listed without its text. */
+  note?: string
 }
 
 export type RepoRoute = { path: string; file: string; kind: string }
@@ -38,23 +42,42 @@ const CODE = /\.([cm]?[jt]s|[jt]sx)$/i
 const COMPONENT = /\.(vue|svelte|astro)$/i
 const EMBEDDED = /\.(vue|svelte|astro|mdx|html)$/i
 const STYLE = /\.(css|scss|sass|less)$/i
-const SUPPORTED = /\.([cm]?[jt]s|[jt]sx|css|scss|sass|less|json|mdx?|vue|svelte|astro|html)$/i
-const GENERATED = /(^|\/)(package-lock|npm-shrinkwrap)\.json$|\.min\.(js|css)$/i
-const IGNORED = /(^|\/)(node_modules|\.git|dist|build|coverage|\.next|\.nuxt|\.output|\.svelte-kit|\.astro|\.angular|\.vercel|\.netlify|\.cache|\.yarn|bower_components|storybook-static|vendor|\.turbo|__MACOSX)(\/|$)/
-const TEST = /\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(__tests__|tests?)\/.*\.[cm]?[jt]sx?$/i
+const GRAPHICS = /\.(png|jpe?g|gif|webp|avif|ico|bmp|tiff?|psd|ai|sketch|fig|icns|svg)$/i
+const MEDIA = /\.(mp[34]|m4a|webm|wav|ogg|flac|mov|avi|mkv|woff2?|ttf|otf|eot|glb|gltf|fbx|obj|stl|blend|hdr|exr)$/i
+/** Formats with no text to show. They are listed, but never read. */
+const BINARY = /\.(zip|gz|tgz|bz2|xz|7z|rar|tar|jar|war|class|exe|dll|so|dylib|a|o|obj|lib|pdb|wasm|node|bin|dat|db|sqlite3?|pdf|docx?|xlsx?|pptx?|pyc|pyd|whl|nupkg|apk|ipa|aab|keystore|jks|pack|idx|parquet|npy|npz|pt|onnx|h5|pkl)$/i
+/** Files that usually hold secrets. They are listed, but never opened, shown, or stored. */
+const SECRET = /(^|\/)\.env(\.(?!example|sample|template)[^/]*)?$|\.(pem|key|p12|pfx|ppk)$|(^|\/)(id_(rsa|dsa|ecdsa|ed25519)|\.npmrc|\.netrc|\.pypirc|credentials)$/i
+const JUNK = /(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini)$/i
+const GENERATED = /(^|\/)((package-lock|npm-shrinkwrap)\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum)$|\.min\.(js|css)$|\.map$/i
+/** `build`, `dist`, `vendor` and `coverage` hold generated or downloaded files, except inside a source folder, where they are ordinary names. */
+const IGNORED = /(^|\/)(node_modules|\.git|\.next|\.nuxt|\.output|\.svelte-kit|\.astro|\.angular|\.vercel|\.netlify|\.cache|\.yarn|bower_components|storybook-static|\.turbo|__MACOSX|\.?venv|site-packages|__pycache__|\.tox|\.mypy_cache|\.pytest_cache|\.gradle|\.idea|\.vs|\.dart_tool|\.build|Pods|DerivedData|cmake-build-[^/]+|(?:bin|obj)\/(?:Debug|Release)|target\/(?:[^/]+\/)?(?:debug|release|doc)|(?<!(?:^|\/)src\/(?:.*\/)?)(?:build|dist|vendor|coverage))(\/|$)/
+const JS_TEST = /\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(__tests__|tests?)\/.*\.[cm]?[jt]sx?$/i
+const OTHER_TEST = /(^|\/)(test_[^/]+|[^/]+_test|conftest)\.pyi?$|_test\.(go|dart|rb|exs|cc|cpp|c|lua)$|_spec\.(rb|lua)$|(Tests?|IT|Spec)\.(java|kts?|scala|cs|swift|php|groovy)$|(^|\/)tests?\.rs$|_tests?\.rs$/
+const TEST_FOLDER = /(^|\/)(tests?|spec|androidTest)\//i
+const isTest = (path: string) => JS_TEST.test(path) || Boolean(languageOf(path)) && (OTHER_TEST.test(path) || TEST_FOLDER.test(path))
 const EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mts', '.cts', '.mjs', '.cjs', '.json', '.vue', '.svelte', '.astro', '.css', '.scss', '.sass', '.less', '.mdx', '.md']
 const MAX_CHARS = 600_000
 
 export const isCode = (path: string) => CODE.test(path) || COMPONENT.test(path)
 export const isIgnored = (path: string) => IGNORED.test(path)
-export const isMappable = (path: string) => SUPPORTED.test(path) && !IGNORED.test(path) && !GENERATED.test(path)
+/** Code in any language, as opposed to documents, data, and media. */
+export const isSource = (path: string) => isCode(path) || Boolean(languageOf(path)) || /\.html$/i.test(path)
+export const isMappable = (path: string) => !IGNORED.test(path) && !JUNK.test(path)
+/** Why a file is listed without its text, if it is. */
+export function unreadReason(path: string, size: number) {
+  if (SECRET.test(path)) return 'This kind of file often holds passwords or keys, so RepoAtlas doesn’t open it.'
+  if (GENERATED.test(path)) return 'This file is written by a tool, so its text isn’t loaded.'
+  if (BINARY.test(path) || MEDIA.test(path) || (GRAPHICS.test(path) && !/\.svg$/i.test(path))) return 'This isn’t a text file, so there is nothing to preview.'
+  return size > MAX_CHARS ? 'This file is too large to preview.' : undefined
+}
 /** The manifest closest to the project root, so a monorepo reports its own name and scripts. */
 export const rootManifest = <T extends { path: string }>(files: T[]) => files.filter((file) => /(^|\/)package\.json$/i.test(file.path)).sort((a, b) => a.path.split('/').length - b.path.split('/').length)[0]
 
-export function analyzeRepository(input: { path: string; content: string }[], name: string, source: 'demo' | 'local' = 'local'): RepoModel {
+export function analyzeRepository(input: { path: string; content: string; note?: string }[], name: string, source: 'demo' | 'local' = 'local'): RepoModel {
   const sources = input
-    .map((file) => ({ path: cleanPath(file.path), content: file.content }))
-    .filter((file) => isMappable(file.path) && file.content.length <= MAX_CHARS)
+    .map((file) => { const path = cleanPath(file.path); const note = file.note ?? unreadReason(path, file.content.length); return { path, note, content: note ? '' : file.content } })
+    .filter((file) => isMappable(file.path))
     .sort((a, b) => a.path.localeCompare(b.path))
   const manifests = sources.filter((file) => /(^|\/)package\.json$/i.test(file.path)).map((file) => ({ dir: folderOf(file.path), data: parseJson<Manifest>(file.content) ?? {} }))
   const root = rootManifest(sources)
@@ -62,30 +85,36 @@ export function analyzeRepository(input: { path: string; content: string }[], na
   const uses = (name: string) => manifests.some(({ data }) => data.dependencies?.[name] ?? data.devDependencies?.[name])
   const frameworks = { next: uses('next'), nuxt: uses('nuxt'), astro: uses('astro'), svelteKit: uses('@sveltejs/kit') }
   const resolve = createResolver(sources, manifests)
+  const readLanguage = createLanguageReader(sources)
+  const runnable = new Set<string>()
 
   const routes: RepoRoute[] = []
   const pageScripts = new Set<string>()
   const links = new Map<string, Map<string, boolean>>()
   const allPaths = sources.map((file) => file.path)
-  const files: RepoFile[] = sources.map(({ path, content }) => {
+  const files: RepoFile[] = sources.map(({ path, content, note }) => {
+    const other = readLanguage(path, content)
     const scripted = CODE.test(path) || EMBEDDED.test(path)
     const code = scripted ? maskSource(embeddedScript(path, content)) : ''
     const found: FoundImport[] = [...(scripted ? codeImports(code) : []), ...(STYLE.test(path) ? styleImports(content) : []), ...(EMBEDDED.test(path) ? markupImports(path, content) : [])]
     const resolved = found.map((item) => ({ ...item, ...resolve(path, item.specifier, item.style) }))
     const route = fileRoute(path, frameworks)
     if (route) routes.push(route)
-    if (scripted && !TEST.test(path)) routes.push(...routerRoutes(path, code, (specifier) => resolve(path, specifier).file), ...serverRoutes(path, code))
+    if (scripted && !isTest(path)) routes.push(...routerRoutes(path, code, (specifier) => resolve(path, specifier).file), ...serverRoutes(path, code))
     const targets = new Map<string, boolean>()
     const link = (target: string | undefined, typeOnly = false) => { if (target && target !== path) targets.set(target, typeOnly && (targets.get(target) ?? true)) }
     for (const item of resolved) { link(item.file, item.typeOnly); if (item.file && /\.html$/i.test(path) && isCode(item.file)) pageScripts.add(item.file) }
     if (scripted) for (const pattern of globImports(path, code)) for (const target of allPaths) if (pattern.test(target)) link(target)
+    for (const { to, soft } of other?.links ?? []) link(to, soft)
+    if (other?.entry && !isTest(path)) runnable.add(path)
+    if (other && !isTest(path)) for (const item of other.routes) routes.push({ path: item.path, file: path, kind: /^(get|post|put|patch|delete)$/i.test(item.method) ? `${item.method.toUpperCase()} endpoint` : 'Endpoint' })
     links.set(path, targets)
-    const imports = [...new Set(found.map((item) => item.specifier))]
+    const imports = [...new Set([...found.map((item) => item.specifier), ...(other?.imports ?? [])])]
     return {
-      path, content, imports, lines: content.split(/\r?\n/).length,
+      path, content, imports, lines: note ? 0 : content.split(/\r?\n/).length, ...(note && { note }),
       dependencies: [...targets.keys()],
-      unresolved: [...new Set(resolved.filter(({ file, local, optional }) => local && !file && !optional).map(({ specifier }) => specifier))],
-      symbols: scripted && !/\.html$/i.test(path) ? codeExports(code) : [],
+      unresolved: [...new Set(resolved.filter(({ file, local, optional }) => local && !file && !optional).map(({ specifier }) => specifier)), ...new Set(other?.unresolved)],
+      symbols: other ? withLines(content, [...new Map(other.symbols.map((item) => [item.name, item])).values()]) : scripted && !/\.html$/i.test(path) ? codeExports(code) : [],
       role: inferRole(path),
     }
   })
@@ -98,9 +127,9 @@ export function analyzeRepository(input: { path: string; content: string }[], na
     files, routes: uniqueRoutes,
     scripts: Object.entries(rootData.scripts ?? {}).flatMap(([script, command]) => typeof command === 'string' ? [{ name: script, command }] : []),
     edges: files.flatMap((file) => [...links.get(file.path)!].map(([to, typeOnly]) => typeOnly ? { from: file.path, to, typeOnly } : { from: file.path, to })),
-    entrypoints: files.filter((file) => isEntrypoint(file.path, frameworks.nuxt) || starts.has(file.path)).map((file) => file.path).slice(0, 12),
-    tests: files.filter((file) => TEST.test(file.path)).map((file) => file.path),
-    loaded: allPaths.filter((path) => listed.has(path) || starts.has(path) || isFrameworkFile(path, frameworks)),
+    entrypoints: files.filter((file) => !file.note && (isEntrypoint(file.path, frameworks.nuxt) || starts.has(file.path) || runnable.has(file.path))).map((file) => file.path).slice(0, 12),
+    tests: files.filter((file) => isTest(file.path)).map((file) => file.path),
+    loaded: allPaths.filter((path) => listed.has(path) || starts.has(path) || runnable.has(path) || /(^|\/)(examples|benches)\/.*\.rs$|(^|\/)build\.rs$/.test(path) || isFrameworkFile(path, frameworks)),
     analyzedAt: new Date().toISOString(), source,
   }
 }
@@ -306,19 +335,27 @@ function codeExports(code: string) {
   for (const match of code.matchAll(/\bexport\s*\*\s*as\s+([\w$]+)/g)) add(match[1], match.index, 're-export')
   for (const match of code.matchAll(/\bexport\s+default\b(?!\s+(?:async\s+)?(?:abstract\s+)?(?:function|class|interface)\b)/g)) add('default', match.index, 'default')
 
+  return withLines(code, [...found.values()])
+}
+
+/** Turns character offsets into line numbers. */
+function withLines(text: string, items: { name: string; index: number; kind: string }[]) {
   let line = 1, cursor = 0
-  return [...found.values()].sort((a, b) => a.index - b.index).map(({ name, index, kind }) => {
-    for (; cursor < index; cursor++) if (code[cursor] === '\n') line++
+  return items.sort((a, b) => a.index - b.index).map(({ name, index, kind }) => {
+    for (; cursor < index; cursor++) if (text[cursor] === '\n') line++
     return { name, line, kind }
   })
 }
 
 function inferRole(path: string) {
-  if (TEST.test(path)) return 'Test'
+  if (isTest(path)) return 'Test'
   if (STYLE.test(path)) return 'Styles'
   if (/\.html$/i.test(path)) return 'Page'
-  if (/\.json$/i.test(path) || /(^|\/)[\w.-]+\.config\.[cm]?[jt]s$/i.test(path)) return 'Config'
+  if (GRAPHICS.test(path) || MEDIA.test(path)) return 'Media'
+  if (/\.(json[c5]?|ya?ml|toml|ini|cfg|conf|xml|plist|properties|gradle|cmake|lock|mod|sum|csproj|sln|props|targets|editorconfig)$|(^|\/)(\.[^/]+|Makefile|Dockerfile[^/]*|CMakeLists\.txt|Gemfile|Rakefile|Procfile|Justfile|gradlew|requirements[\w-]*\.txt)$/i.test(path) || /(^|\/)[\w.-]+\.config\.[cm]?[jt]s$/i.test(path)) return 'Config'
+  if (/\.(txt|rst|adoc|org|tex)$|(^|\/)(LICENSE|LICENCE|COPYING|NOTICE|AUTHORS|CHANGELOG|README|CONTRIBUTING)[^/]*$/i.test(path)) return 'Docs'
   if (/\.mdx?$/i.test(path) && !/(^|\/)pages\//i.test(path)) return 'Docs'
+  if (!isSource(path) && !/\.mdx?$/i.test(path)) return 'Other'
   if (/(^|\/)(routes?|pages?)\//i.test(path) || /(^|\/)(page|layout|route)\.[jt]sx?$/i.test(path)) return 'Route'
   if (/(^|\/)components?\//i.test(path)) return 'Component'
   if (/(^|\/)(hooks?|composables)\//i.test(path)) return 'Hook'
@@ -329,7 +366,7 @@ function inferRole(path: string) {
 
 /** Nested index files are usually barrels, so `index` only counts at a package's root or its src folder. */
 function isEntrypoint(path: string, nuxt: boolean) {
-  if (TEST.test(path)) return false
+  if (isTest(path)) return false
   if (nuxt && /^(?:app\/)?app\.vue$/i.test(path)) return true
   return /(^|\/)(main|app|server|cli)\.([cm]?[jt]s|[jt]sx)$/i.test(path) || /^(?:(?:apps|packages)\/[^/]+\/)?(?:src\/)?index\.([cm]?[jt]s|[jt]sx)$/i.test(path)
 }
@@ -367,7 +404,7 @@ function strings(value: unknown, depth = 0): string[] {
 }
 
 function fileRoute(path: string, frameworks: Frameworks): RepoRoute | undefined {
-  if (TEST.test(path)) return undefined
+  if (isTest(path)) return undefined
   const clean = (route: string) => `/${route.split('/').filter((part) => part && !/^\(.+\)$/.test(part)).join('/')}`.replace(/\/index$/i, '') || '/'
   const svelte = frameworks.svelteKit ? path.match(/(?:^|\/)src\/routes\/(.*?)\+(page|server)(?:@[^./]*)?\.(?:svelte|[jt]s)$/i) : null
   if (svelte) return svelte[2].toLowerCase() === 'server' ? { path: clean(svelte[1]), file: path, kind: 'SvelteKit endpoint' } : /\.svelte$/i.test(path) ? { path: clean(svelte[1]), file: path, kind: 'SvelteKit' } : undefined
@@ -394,7 +431,7 @@ function nextRoute(path: string, usesNext: boolean): RepoRoute | undefined {
   }
   // A plain `pages/` folder is common outside Next.js, so file-based page routes need `next` in package.json.
   const page = usesNext ? path.match(/^(?:.*\/)?pages\/(.+)\.[jt]sx?$/i) : null
-  if (page && !TEST.test(path) && !/(^|\/)_(app|document|error)$|\.d$/i.test(page[1])) return { path: `/${page[1].replace(/(^|\/)index$/i, '')}`, file: path, kind: 'Pages Router' }
+  if (page && !isTest(path) && !/(^|\/)_(app|document|error)$|\.d$/i.test(page[1])) return { path: `/${page[1].replace(/(^|\/)index$/i, '')}`, file: path, kind: 'Pages Router' }
   return undefined
 }
 

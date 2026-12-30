@@ -7,7 +7,8 @@ export type GraphNode = { path: string; hop: number; layer?: number; folder?: Fo
 /** A folder drawn as one item. `path` is unique, and `files` lists what it holds, busiest first. */
 export type Folder = { path: string; name: string; files: string[] }
 export type GraphEdge = { from: string; to: string }
-export type Neighbourhood = { nodes: GraphNode[]; edges: GraphEdge[]; hiddenCount: number }
+/** Layers from `loose` on hold items that nothing links to. */
+export type Neighbourhood = { nodes: GraphNode[]; edges: GraphEdge[]; hiddenCount: number; loose?: number }
 
 export const fileName = (path: string) => path.split('/').pop() ?? path
 export const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/'))) || '/'
@@ -123,7 +124,7 @@ function layersOf(ranked: string[], outgoing: Map<string, string[]>, imported: S
   return layers
 }
 
-/** Every linked file, layered so that importers come before the files they import. */
+/** Files layered so that importers come before what they import, with unlinked files in a last layer if there is room. */
 export function wholeProject(repo: RepoModel, selected: string, limit: number): Neighbourhood {
   const outgoing = new Map<string, string[]>()
   const imported = new Set<string>()
@@ -137,21 +138,22 @@ export function wholeProject(repo: RepoModel, selected: string, limit: number): 
   const usedBy = new Set(repo.edges.filter((edge) => edge.to === selected).map((edge) => edge.from))
   const imports = new Set(outgoing.get(selected))
   const hop = (path: string) => imports.has(path) ? 1 : usedBy.has(path) ? -1 : UNRELATED
+  const loose = Math.max(-1, ...layers.values()) + 1
+  for (const file of repo.files) { if (ranked.length >= limit) break; if (!layers.has(file.path)) ranked.push(file.path) }
   const chosen = ranked.slice(0, limit)
-  const nodes: GraphNode[] = [{ path: selected, hop: 0, layer: layers.get(selected) ?? 0 }]
+  const nodes: GraphNode[] = [{ path: selected, hop: 0, layer: layers.get(selected) ?? loose }]
   // Paths are sorted so that files keep their place when the selection changes.
-  for (const path of chosen.filter((item) => item !== selected).sort()) nodes.push({ path, hop: hop(path), layer: layers.get(path) })
+  for (const path of chosen.filter((item) => item !== selected).sort()) nodes.push({ path, hop: hop(path), layer: layers.get(path) ?? loose })
   const visible = new Set(nodes.map((node) => node.path))
-  return { nodes, edges: repo.edges.filter((edge) => visible.has(edge.from) && visible.has(edge.to)), hiddenCount: repo.files.length - nodes.length }
+  return { nodes, edges: repo.edges.filter((edge) => visible.has(edge.from) && visible.has(edge.to)), hiddenCount: repo.files.length - nodes.length, loose }
 }
 
 /** Splits the project into at most `limit` folders, opening the fullest ones first. Tests are left in place. */
 export function foldersOf(repo: RepoModel, limit: number): Folder[] {
-  const linked = new Set(repo.edges.flatMap((edge) => [edge.from, edge.to]))
   const rank = new Map(mostConnected(repo, Infinity).map((item, index) => [item.path, index]))
   // An `own` group holds the files directly inside a folder, and cannot be opened further.
   type Group = { dir: string; own: boolean; files: string[] }
-  let groups: Group[] = [{ dir: '', own: false, files: repo.files.map((file) => file.path).filter((path) => linked.has(path)) }]
+  let groups: Group[] = [{ dir: '', own: false, files: repo.files.map((file) => file.path) }]
   const closed = new Set<Group>()
   for (;;) {
     const next = groups.filter((group) => !group.own && !closed.has(group)).sort((a, b) => b.files.length - a.files.length)[0]
@@ -195,11 +197,14 @@ export function folderGraph(repo: RepoModel, selected: string, limit: number): N
     imported.add(to)
   }
   const ranked = [...folders].sort((a, b) => b.files.length - a.files.length).map((folder) => folder.path)
-  const layers = layersOf(ranked, outgoing, imported)
+  const layers = layersOf(ranked.filter((path) => outgoing.has(path) || imported.has(path)), outgoing, imported)
+  // Folders with no links stand after the rest, a few to a column.
+  const loose = Math.max(-1, ...layers.values()) + 1
+  ranked.filter((path) => !layers.has(path)).forEach((path, index) => layers.set(path, loose + Math.floor(index / 5)))
   const current = owner.get(selected) ?? ranked[0]
   const hop = (path: string) => path === current ? 0 : edges.has(`${current}|${path}`) ? 1 : edges.has(`${path}|${current}`) ? -1 : UNRELATED
   const nodes = folders.map((folder) => ({ path: folder.path, hop: hop(folder.path), layer: layers.get(folder.path), folder })).sort((a, b) => Math.abs(a.hop) - Math.abs(b.hop) || a.path.localeCompare(b.path))
-  return { nodes, edges: [...edges.values()], hiddenCount: repo.files.length - owner.size }
+  return { nodes, edges: [...edges.values()], hiddenCount: repo.files.length - owner.size, loose }
 }
 
 /** Groups of files that import each other in a loop, each with one concrete loop to follow. Type-only imports vanish when compiled, so they are left out. */
@@ -255,5 +260,5 @@ export function importCycles(repo: RepoModel) {
 export function unimportedFiles(repo: RepoModel) {
   const reached = new Set([...repo.edges.map((edge) => edge.to), ...repo.entrypoints, ...repo.loaded, ...repo.tests, ...repo.routes.map((route) => route.file)])
   const byConvention = /\.d\.[cm]?ts$|\.config\.[cm]?[jt]s$|\.(stories|setup|mock|bench)\.|(^|\/)(scripts?|bin|e2e|cypress|__mocks__|\.[^/]+)\/|(^|\/)(layout|template|loading|error|not-found|global-error|default|middleware|proxy|instrumentation|instrumentation-client|sitemap|robots|manifest|opengraph-image|icon|_app|_document|_error|sw|service-worker)\.[cm]?[jt]sx?$/i
-  return repo.files.filter((file) => /\.([cm]?[jt]s|[jt]sx|vue|svelte|astro)$/i.test(file.path) && !reached.has(file.path) && !byConvention.test(file.path)).map((file) => file.path)
+  return repo.files.filter((file) => /\.([cm]?[jt]s|[jt]sx|vue|svelte|astro|rs)$/i.test(file.path) && !reached.has(file.path) && !byConvention.test(file.path)).map((file) => file.path)
 }

@@ -47,10 +47,10 @@ export default function ThreeGraph({ repo, selected, onSelect, onUnavailable, sc
 
   return <div className="map-stage three-stage" role="group" aria-label={`3D dependency map for ${selected.path}`}>
     <div className="three-host" ref={host}>
-      {hops.map((hop) => <span key={`hop:${hop}`} ref={track(`hop:${hop}`)} className="three-heading">{scope !== 'near' ? (hop === 0 ? 'Start' : `Level ${hop}`) : HOP_NAMES[hop]}</span>)}
+      {hops.map((hop) => <span key={`hop:${hop}`} ref={track(`hop:${hop}`)} className="three-heading">{scope !== 'near' ? graph.loose !== undefined && hop >= graph.loose ? (hop === graph.loose ? 'Not linked' : '') : (hop === 0 ? 'Start' : `Level ${hop}`) : HOP_NAMES[hop]}</span>)}
       {graph.nodes.map((node) => <button key={node.path} ref={track(node.path)} className="three-label" data-far={Math.abs(node.hop) > 1 || undefined} aria-current={node.hop === 0 || undefined} aria-label={`${node.folder ? `${node.folder.path} folder, ${plural(node.folder.files.length, 'file')}` : node.path}, ${node.hop === 0 ? 'selected' : node.hop === UNRELATED ? 'not directly linked' : `${Math.abs(node.hop)} ${Math.abs(node.hop) === 1 ? 'hop' : 'hops'} ${node.hop < 0 ? 'upstream' : 'downstream'}`}`} title={node.folder ? `${node.folder.path} (${plural(node.folder.files.length, 'file')})` : node.path} onClick={() => pick(node.path)} onPointerEnter={() => scene.current?.setHover(node.path)} onPointerLeave={() => scene.current?.setHover(null)} onFocus={() => scene.current?.setHover(node.path)} onBlur={() => scene.current?.setHover(null)}>{node.folder ? <>{node.folder.name}<small>{node.folder.files.length}</small></> : fileName(node.path)}</button>)}
     </div>
-    {graph.nodes.length === 1 && <p className="three-message">No local imports connect to this file.</p>}
+    {graph.nodes.length === 1 && <p className="three-message">Nothing links to this file, or RepoAtlas can’t see the link.</p>}
     <div className="three-tools" role="group" aria-label="3D view controls">
       {canDrift && <button className="icon-button" aria-label={drift ? 'Pause movement' : 'Play movement'} title={drift ? 'Pause movement' : 'Play movement'} onClick={() => { driftWanted = !drift; setDrift(!drift) }}>{drift ? <Pause size={16} /> : <Play size={16} />}</button>}
       <button className="icon-button" aria-label="Rotate left" title="Rotate left" onClick={() => scene.current?.rotateBy(-0.3)}><RotateCw size={16} /></button>
@@ -59,6 +59,6 @@ export default function ThreeGraph({ repo, selected, onSelect, onUnavailable, sc
       <button className="icon-button" aria-label="Zoom in" title="Zoom in" onClick={() => scene.current?.zoomBy(1.25)}><Plus size={16} /></button>
       <button className="icon-button" aria-label="Reset view" title="Reset view" onClick={() => scene.current?.reset()}><Scan size={16} /></button>
     </div>
-    <p className="three-hint">{scope === 'all' ? 'Files come before what they import.' : scope === 'folders' ? 'Select a folder to open its busiest file.' : 'Drag to orbit. Select a file to recenter.'}{graph.hiddenCount > 0 && ` ${graph.hiddenCount} ${scope === 'all' ? 'unlinked or less connected' : scope === 'folders' ? 'unlinked' : 'more nearby'} ${graph.hiddenCount === 1 ? 'file is' : 'files are'} not drawn.`}</p>
+    <p className="three-hint">{scope === 'all' ? 'Files come before what they import.' : scope === 'folders' ? 'Select a folder to open its busiest file.' : 'Drag to orbit. Select a file to recenter.'}{graph.hiddenCount > 0 && ` ${graph.hiddenCount} ${scope === 'all' ? 'less connected' : 'more nearby'} ${graph.hiddenCount === 1 ? 'file is' : 'files are'} not drawn.`}</p>
   </div>
 }
