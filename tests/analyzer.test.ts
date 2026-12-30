@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { analyzeRepository, maskSource } from '../src/analyzer.ts'
+import { furthestFrom, importCycles, mostConnected, neighbourhood, startingFile, tracePath, unimportedFiles, wholeProject } from '../src/graph.ts'
+
+const analyze = (files: Record<string, string>) => analyzeRepository(Object.entries(files).map(([path, content]) => ({ path, content })), 'fixture')
+const links = (files: Record<string, string>) => analyze(files).edges.map((edge) => `${edge.from} > ${edge.to}`)
+const routes = (files: Record<string, string>) => analyze(files).routes.map((route) => `${route.path} ${route.file}`)
+
+test('resolves relative, index, dynamic, require and re-export imports', () => {
+  assert.deepEqual(links({ 'src/main.ts': `import a from './a'\nimport './lib'\nexport * from './b'\nawait import('./c')\nconst d = require('../d')`, 'src/a.ts': '', 'src/lib/index.ts': '', 'src/b.tsx': '', 'src/c.js': '', 'd.js': '' }),
+    ['src/main.ts > src/a.ts', 'src/main.ts > src/b.tsx', 'src/main.ts > src/lib/index.ts', 'src/main.ts > src/c.js', 'src/main.ts > d.js'])
+})
+
+test('maps .js specifiers to TypeScript sources', () => {
+  assert.deepEqual(links({ 'main.ts': `import './a.js'\nimport './b.js'\nimport './c.mjs'`, 'a.ts': '', 'b.tsx': '', 'c.mts': '' }), ['main.ts > a.ts', 'main.ts > b.tsx', 'main.ts > c.mts'])
+})
+
+test('ignores import text in comments, strings, templates and regular expressions', () => {
+  assert.deepEqual(links({ 'main.ts': [`// import './a'`, `/* import './a' */`, 'const s = `import "./a" ${`import "./a"`}`', `const q = "import x from './a'"`, `const r = /['"\`]\\/\\*/`, `const u = 'https://x.dev' // import './a'`, `switch (1) { case 1: // import './a'\n}`, `import './b'`].join('\n'), 'a.ts': '', 'b.ts': '' }), ['main.ts > b.ts'])
+})
+
+test('keeps reading after apostrophes and URLs in JSX text', () => {
+  assert.deepEqual(links({ 'main.tsx': `const a = <p>Don't stop https://x.dev</p>\nconst b = import('./b')`, 'b.ts': '' }), ['main.tsx > b.ts'])
+})
+
+test('masking keeps offsets and line numbers', () => {
+  const source = 'const a = `one\ntwo ${b} three`\n// note\nexport const c = 1'
+  assert.equal(maskSource(source).length, source.length)
+  assert.equal(analyze({ 'a.ts': source }).files[0].symbols[0].line, 4)
+})
+
+test('resolves tsconfig paths, including comments, extends and baseUrl', () => {
+  assert.deepEqual(links({ 'tsconfig.json': `{ // app\n "compilerOptions": { "paths": { "@/*": ["./src/*"], }, }, }`, 'src/main.ts': `import '@/lib/a'`, 'src/lib/a.ts': '' }), ['src/main.ts > src/lib/a.ts'])
+  assert.deepEqual(links({ 'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"~/*":["app/*"]}}}', 'web/tsconfig.json': '{"extends":"../tsconfig.base"}', 'web/main.ts': `import '~/a'`, 'app/a.ts': '' }), ['web/main.ts > app/a.ts'])
+  assert.deepEqual(links({ 'jsconfig.json': '{"compilerOptions":{"baseUrl":"src"}}', 'src/main.js': `import 'lib/a'\nimport 'react'`, 'src/lib/a.js': '' }), ['src/main.js > src/lib/a.js'])
+})
+
+test('resolves workspace packages by name', () => {
+  assert.deepEqual(links({ 'package.json': '{"name":"root"}', 'packages/ui/package.json': '{"name":"@acme/ui"}', 'packages/ui/src/index.ts': '', 'packages/ui/src/button.tsx': '', 'apps/web/main.ts': `import '@acme/ui'\nimport '@acme/ui/button'` }), ['apps/web/main.ts > packages/ui/src/index.ts', 'apps/web/main.ts > packages/ui/src/button.tsx'])
+})
+
+test('resolves stylesheet imports and Sass partials', () => {
+  assert.deepEqual(links({ 'a.scss': `/* @import './c.css' */\n@use 'vars';\n@import url("./b.css");`, '_vars.scss': '', 'b.css': '', 'c.css': '' }), ['a.scss > _vars.scss', 'a.scss > b.css'])
+})
+
+test('reports broken local imports but not packages or assets', () => {
+  const repo = analyze({ 'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}', 'main.ts': `import './gone'\nimport '@/gone'\nimport 'react'\nimport './logo.svg'\nimport './chart.utils'\nimport '../../outside'` })
+  assert.deepEqual(repo.files.find((file) => file.path === 'main.ts')?.unresolved, ['./gone', '@/gone', './chart.utils', '../../outside'])
+})
+
+test('finds declared, listed, default and re-exported symbols', () => {
+  const names = analyze({ 'a.ts': `const a = 1, b = 2\nexport { a, b as c }\nexport default a\nexport async function* go() {}\nexport abstract class K {}\nexport type T = string\nexport { x } from './x'\nexport * as ns from './y'` }).files[0].symbols.map((symbol) => symbol.name)
+  assert.deepEqual(names, ['a', 'c', 'default', 'go', 'K', 'T', 'x', 'ns'])
+})
+
+test('finds Next.js routes, and only treats pages/ as routes when Next.js is used', () => {
+  assert.deepEqual(routes({ 'package.json': '{"dependencies":{"next":"15"}}', 'app/(shop)/cart/page.tsx': '', 'app/@modal/x/page.tsx': '', 'app/api/hi/route.ts': '', 'src/pages/index.tsx': '', 'src/pages/blog/[slug].tsx': '', 'src/pages/_app.tsx': '' }),
+    ['/ src/pages/index.tsx', '/api/hi app/api/hi/route.ts', '/blog/[slug] src/pages/blog/[slug].tsx', '/cart app/(shop)/cart/page.tsx', '/x app/@modal/x/page.tsx'])
+  assert.deepEqual(routes({ 'package.json': '{}', 'src/pages/Home.tsx': '', 'src/main.tsx': '' }), [])
+})
+
+test('finds nested React Router routes in JSX', () => {
+  const app = `import { Home } from './Home'\nimport Team from './Team'\nconst User = lazy(() => import('./User'))\n<Routes><Route path="/" element={<Home />} /><Route path="team" element={<Auth><Team a={1} /></Auth>}><Route index element={<Home />} /><Route path=":id" element={<User />} /></Route><Route path="*" element={<Navigate to="/" />} /></Routes>`
+  assert.deepEqual(routes({ 'src/App.tsx': app, 'src/Home.tsx': '', 'src/Team.tsx': '', 'src/User.tsx': '' }), ['/ src/Home.tsx', '/team src/Team.tsx', '/team src/Home.tsx', '/team/:id src/User.tsx'])
+})
+
+test('finds nested React Router routes in objects', () => {
+  const app = `import Root from './Root'\nimport Home from './Home'\nconst router = createBrowserRouter([{ path: '/', element: <Root />, children: [{ index: true, Component: Home }, { path: 'about', lazy: () => import('./About') }] }])`
+  assert.deepEqual(routes({ 'main.tsx': app, 'Root.tsx': '', 'Home.tsx': '', 'About.tsx': '' }).sort(), ['/ Home.tsx', '/ Root.tsx', '/about About.tsx'])
+})
+
+test('uses the root manifest and survives malformed ones', () => {
+  assert.deepEqual(analyze({ 'apps/web/package.json': '{"scripts":{"no":"no"}}', 'package.json': '{"scripts":{"build":"tsc"}}' }).scripts, [{ name: 'build', command: 'tsc' }])
+  assert.deepEqual(analyze({ 'package.json': '{oops', 'a.ts': '' }).scripts, [])
+})
+
+test('traces shortest paths and survives import cycles', () => {
+  const repo = analyze({ 'a.ts': `import './b'\nimport './c'`, 'b.ts': `import './d'\nimport './a'`, 'c.ts': `import './b'`, 'd.ts': '' })
+  assert.deepEqual(tracePath(repo, 'a.ts', 'd.ts'), ['a.ts', 'b.ts', 'd.ts'])
+  assert.deepEqual(tracePath(repo, 'd.ts', 'a.ts'), [])
+  assert.equal(furthestFrom(repo, 'a.ts'), 'd.ts')
+  assert.equal(mostConnected(repo, 1)[0].path, 'b.ts')
+  assert.equal(startingFile(repo), 'b.ts')
+  const near = neighbourhood(repo, 'b.ts', [1, 1])
+  assert.equal(new Set(near.nodes.map((node) => node.path)).size, near.nodes.length)
+  assert.ok(near.hiddenCount >= 1)
+})
+
+test('stays fast on large and awkward files', () => {
+  const started = performance.now()
+  analyze({ 'big.js': 'export const a = 1;\n'.repeat(25_000), 'open.js': 'import { '.repeat(20_000), 'tick.js': '`${'.repeat(20_000), 'quote.js': `'`.repeat(100_001), 'slash.js': '(/a'.repeat(50_000), 'route.tsx': '<Route path="a" '.repeat(5_000) })
+  assert.ok(performance.now() - started < 3000, `took ${Math.round(performance.now() - started)}ms`)
+})
+
+test('finds import cycles once each, with a real loop', () => {
+  const repo = analyze({ 'a.ts': `import './b'`, 'b.ts': `import './c'\nimport './z'`, 'c.ts': `import './a'\nimport './b'`, 'x.ts': `import './y'`, 'y.ts': `import './x'`, 'z.ts': '', 'self.ts': `import './self'` })
+  const cycles = importCycles(repo)
+  assert.deepEqual(cycles.map((cycle) => cycle.files), [3, 2])
+  for (const { loop } of cycles) loop.forEach((path, index) => assert.ok(repo.edges.some((edge) => edge.from === path && edge.to === loop[(index + 1) % loop.length])))
+  assert.deepEqual(importCycles(analyze({ 'a.ts': `import './b'`, 'b.ts': '' })), [])
+})
+
+test('handles very long import chains', () => {
+  const chain = Object.fromEntries(Array.from({ length: 1500 }, (_, index) => [`f${index}.ts`, `import './f${(index + 1) % 1500}'`]))
+  assert.equal(importCycles(analyze(chain))[0].files, 1500)
+})
+
+test('lists loose files but not entry points, tests, config or framework files', () => {
+  assert.deepEqual(unimportedFiles(analyze({ 'src/main.ts': `import './used'`, 'src/used.ts': '', 'src/loose.ts': '', 'src/a.test.ts': '', 'vite.config.ts': '', 'app/layout.tsx': '', 'app/page.tsx': '', 'env.d.ts': '' })), ['src/loose.ts'])
+})
+
+test('whole-project map layers files, keeps the selection, and stays within its limit', () => {
+  const repo = analyze({ 'a.ts': `import './c'\nimport './b'`, 'b.ts': `import './c'`, 'c.ts': '', 'p.ts': `import './q'`, 'q.ts': `import './p'`, 'alone.ts': '' })
+  const layers = Object.fromEntries(wholeProject(repo, 'b.ts', 50).nodes.map((node) => [node.path, [node.layer, node.hop]]))
+  assert.deepEqual([layers['a.ts'], layers['b.ts'], layers['c.ts']], [[0, -1], [1, 0], [2, 1]])
+  assert.ok('p.ts' in layers && 'q.ts' in layers && !('alone.ts' in layers))
+  assert.equal(wholeProject(repo, 'alone.ts', 2).nodes.length, 3)
+})

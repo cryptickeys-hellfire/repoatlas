@@ -3,9 +3,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js'
 import { LineSegments2 } from 'three/addons/lines/LineSegments2.js'
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js'
-import type { GraphNode, Neighbourhood } from '../graph'
+import { UNRELATED, type GraphNode, type Neighbourhood } from '../graph'
 
-const COLORS = { selected: 0xb7e07a, in: 0xe3ab62, out: 0x7dbfd6, idle: 0x4b5852, plate: 0x9fb0a6 }
+const COLORS = { selected: 0xb7e07a, in: 0xe3ab62, out: 0x7dbfd6, idle: 0x4b5852, idleDense: 0x2c3632, plate: 0x9fb0a6, unrelated: 0x7f8d86 }
 const FOV = 32
 const CURVE_STEPS = 18
 const TWEEN_MS = 420
@@ -14,7 +14,7 @@ const HOME = { azimuth: -0.4, polar: 1.27 }
 type Placed = GraphNode & { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshStandardMaterial>; from: THREE.Vector3; to: THREE.Vector3; radius: number }
 export type GraphScene = ReturnType<typeof createGraphScene>
 
-const hopColor = (hop: number) => hop === 0 ? COLORS.selected : hop < 0 ? COLORS.in : COLORS.out
+const hopColor = (hop: number) => hop === UNRELATED ? COLORS.unrelated : hop === 0 ? COLORS.selected : hop < 0 ? COLORS.in : COLORS.out
 
 /**
  * Lays files out in layers by import distance: importers on one side, imports on the other.
@@ -80,8 +80,9 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
   const invalidate = () => { if (!frame && !disposed && onScreen && !document.hidden && size.width) frame = requestAnimationFrame(draw) }
 
   function layout() {
+    const whole = graph.nodes[0].layer !== undefined
     const layers = new Map<number, GraphNode[]>()
-    for (const node of graph.nodes) layers.set(node.hop, [...(layers.get(node.hop) ?? []), node])
+    for (const node of [...graph.nodes].sort((a, b) => whole ? a.path.localeCompare(b.path) : 0)) { const layer = node.layer ?? node.hop; const list = layers.get(layer); if (list) list.push(node); else layers.set(layer, [node]) }
     const hops = [...layers.keys()].sort((a, b) => a - b)
     const spots = new Map<string, THREE.Vector3>()
     plates.children.forEach((child) => (child as THREE.Mesh).geometry.dispose())
@@ -96,7 +97,29 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
       plates.add(fill, outline)
     }
 
-    if (portrait) {
+    if (whole) {
+      // Each layer is a grid on its own plate, so a large project grows in depth instead of off screen.
+      const largest = Math.max(...hops.map((hop) => layers.get(hop)!.length))
+      const across = Math.max(portrait ? 4 : 5, Math.ceil(Math.sqrt(largest) * (portrait ? 1 : 1.25)))
+      const step = portrait ? 6 / across : 1.05
+      const gap = portrait ? Math.max(1.7, 9 / hops.length) : 3.4
+      const deepest = Math.ceil(largest / across)
+      const half = ((hops.length - 1) / 2) * gap
+      hops.forEach((hop, order) => {
+        const items = layers.get(hop)!
+        const main = (order - (hops.length - 1) / 2) * gap
+        items.forEach((node, index) => {
+          const slot = index % across, row = Math.floor(index / across)
+          const a = ((Math.min(across, items.length - row * across) - 1) / 2 - slot) * step
+          const depth = ((Math.ceil(items.length / across) - 1) / 2 - row) * 1.15
+          spots.set(node.path, portrait ? new THREE.Vector3(-a, -main, depth) : new THREE.Vector3(main, a, depth))
+        })
+        if (portrait) addPlate(across * step + 0.8, deepest * 1.15 + 0.9, new THREE.Vector3(0, -main, 0), 'x')
+        else { addPlate(deepest * 1.15 + 0.9, across * step + 0.8, new THREE.Vector3(main, 0, 0), 'y'); headings.push({ key: `hop:${hop}`, point: new THREE.Vector3(main, (across * step + 0.8) / 2, 0) }) }
+      })
+      const spread = (deepest * 1.15) / 2
+      extent = portrait ? { x: (across * step) / 2, y: half + spread * 0.35 } : { x: half + spread * 0.5, y: (across * step) / 2 + spread * 0.3 }
+    } else if (portrait) {
       // Narrow screens: layers stack top to bottom, three files to a row.
       const rows = hops.flatMap((hop) => { const items = layers.get(hop)!; return Array.from({ length: Math.ceil(items.length / 3) }, (_, row) => ({ hop, first: row === 0, items: items.slice(row * 3, row * 3 + 3) })) })
       const gap = 1.9
@@ -153,8 +176,9 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
     const colors = (lines.geometry.attributes.instanceColorStart as THREE.InterleavedBufferAttribute).data
     const focus = hovered ?? graph.nodes[0].path
     const color = new THREE.Color()
+    const idle = graph.edges.length > 60 ? COLORS.idleDense : COLORS.idle
     graph.edges.forEach((edge, index) => {
-      color.set(edge.to === focus ? COLORS.in : edge.from === focus ? COLORS.out : COLORS.idle)
+      color.set(edge.to === focus ? COLORS.in : edge.from === focus ? COLORS.out : idle)
       for (let offset = 0; offset < CURVE_STEPS * 2; offset++) color.toArray(colors.array, (index * CURVE_STEPS * 2 + offset) * 3)
       cones!.setColorAt(index, color)
     })
@@ -196,22 +220,30 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
     const dots = [...nodes.values()].map((node) => { const { x, y } = toScreen(node.mesh.position); const r = node.radius * pixelsPerUnit; return { node, x, y, r, box: { left: x - r, top: y - r, right: x + r, bottom: y + r } } })
     const tools = host.parentElement?.querySelector<HTMLElement>('.three-tools')
     const taken: Box[] = tools ? [{ left: tools.offsetLeft, top: tools.offsetTop, right: tools.offsetLeft + tools.offsetWidth, bottom: tools.offsetTop + tools.offsetHeight }] : []
-    const place = (key: string, spots: [number, number][], own?: string) => {
+    const place = (key: string, spots: [number, number][], own?: GraphNode) => {
       const element = labels.get(key)
       if (!element) return
       const [width, height] = sizes.get(key) ?? [0, 0]
-      const box = spots.map(([left, top]) => ({ left, top, right: left + width, bottom: top + height })).find((candidate) => !taken.some((other) => overlaps(candidate, other)) && !dots.some((dot) => dot.node.path !== own && overlaps(candidate, dot.box)))
+      const boxes = spots.map(([left, top]) => ({ left, top, right: left + width, bottom: top + height }))
+      const linked = own && own.hop !== UNRELATED
+      // Names of linked files may cover unrelated dots, and the selected file is always named.
+      const box = boxes.find((candidate) => candidate.left >= 2 && candidate.right <= size.width - 2 && !taken.some((other) => overlaps(candidate, other)) && !dots.some((dot) => dot.node.path !== own?.path && !(linked && dot.node.hop === UNRELATED) && overlaps(candidate, dot.box))) ?? (own?.hop === 0 ? boxes[0] : undefined)
       // With no free spot the label is dropped. Its node stays, and hovering it moves the label to the front.
       element.style.visibility = box ? 'visible' : 'hidden'
       if (box) { element.style.transform = `translate(${Math.round(box.left)}px, ${Math.round(box.top)}px)`; taken.push(box) }
     }
     dots.sort((a, b) => Number(b.node.path === hovered) - Number(a.node.path === hovered) || Math.abs(a.node.hop) - Math.abs(b.node.hop) || b.node.mesh.position.z - a.node.mesh.position.z)
+    // Unrelated files are only named while there is room and time; hovering names any of them.
+    let budget = 40
     for (const { node, x, y, r } of dots) {
+      if (node.hop === UNRELATED && node.path !== hovered && budget-- <= 0) { const element = labels.get(node.path); if (element) element.style.visibility = 'hidden'; continue }
       const [width, height] = sizes.get(node.path) ?? [0, 0]
       const below: [number, number] = [x - width / 2, y + r + 4], above: [number, number] = [x - width / 2, y - r - 4 - height]
       const left: [number, number] = [x - r - 6 - width, y - height / 2], right: [number, number] = [x + r + 6, y - height / 2]
-      place(node.path, node.hop < 0 ? [below, left, above, right] : [below, right, above, left], node.path)
+      place(node.path, node.hop < 0 ? [below, left, above, right] : [below, right, above, left], node)
     }
+    // The portrait layout has no headings, so clear any left from before the screen was rotated.
+    if (!headings.length) labels.forEach((element, key) => { if (key.startsWith('hop:')) element.style.visibility = 'hidden' })
     for (const { key, point: position } of headings) { const { x, y } = toScreen(position); const [width, height] = sizes.get(key) ?? [0, 0]; place(key, [[x - width / 2, y - height - 4], [x - width / 2, y + 12]]) }
   }
 
@@ -251,7 +283,7 @@ export function createGraphScene(host: HTMLElement, labels: Map<string, HTMLElem
     for (const node of next.nodes) {
       const old = previous.get(node.path)
       const mesh = old?.mesh ?? new THREE.Mesh(sphere, new THREE.MeshStandardMaterial({ roughness: 0.5 }))
-      const radius = node.hop === 0 ? 0.25 : Math.abs(node.hop) === 1 ? 0.16 : 0.11
+      const radius = node.hop === 0 ? 0.25 : Math.abs(node.hop) === 1 ? 0.16 : node.hop === UNRELATED ? 0.09 : 0.11
       if (!old) { mesh.position.copy(origin); scene.add(mesh) }
       mesh.scale.setScalar(radius)
       mesh.material.color.set(hopColor(node.hop))

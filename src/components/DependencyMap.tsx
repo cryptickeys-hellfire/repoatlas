@@ -21,14 +21,15 @@ class GraphBoundary extends Component<{ onError: () => void; children: ReactNode
 
 export function DependencyMap({ repo, selected, onSelect, onShowModule, onShowSource }: MapProps & { onShowModule: () => void; onShowSource: () => void }) {
   const [mode, setMode] = useState<'2d' | '3d'>(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches ? '2d' : '3d')
+  const [scope, setScope] = useState<'near' | 'all'>('near')
   const [unavailable, setUnavailable] = useState(false)
   const shown = unavailable ? '2d' : mode
   const usedBy = repo.edges.filter((edge) => edge.to === selected.path).length
   return <section className="panel map-panel" aria-label="Dependency map">
-    <PanelHeader title="Dependency map" action={<div className="segmented" role="group" aria-label="Map style">{(['2d', '3d'] as const).map((item) => <button key={item} aria-pressed={shown === item} disabled={item === '3d' && unavailable} onClick={() => setMode(item)}>{shown === item && <motion.span layoutId="map-mode" className="segmented-thumb" transition={{ duration: 0.18 }} />}<span>{item.toUpperCase()}</span></button>)}</div>} />
+    <PanelHeader title="Dependency map" action={<div className="map-switches">{shown === '3d' && <div className="segmented" role="group" aria-label="Map scope">{([['near', 'Nearby'], ['all', 'Whole project']] as const).map(([id, label]) => <button key={id} aria-pressed={scope === id} onClick={() => setScope(id)}>{scope === id && <motion.span layoutId="map-scope" className="segmented-thumb" transition={{ duration: 0.18 }} />}<span>{label}</span></button>)}</div>}<div className="segmented" role="group" aria-label="Map style">{(['2d', '3d'] as const).map((item) => <button key={item} aria-pressed={shown === item} disabled={item === '3d' && unavailable} onClick={() => setMode(item)}>{shown === item && <motion.span layoutId="map-mode" className="segmented-thumb" transition={{ duration: 0.18 }} />}<span>{item.toUpperCase()}</span></button>)}</div></div>} />
     {unavailable && <p className="map-note" role="status">3D needs WebGL, which isn’t available in this browser. Showing the 2D map.</p>}
     {shown === '3d'
-      ? <GraphBoundary onError={() => setUnavailable(true)}><Suspense fallback={<div className="map-stage map-loading"><span className="spinner" />Loading 3D map</div>}><ThreeGraph repo={repo} selected={selected} onSelect={onSelect} onUnavailable={() => setUnavailable(true)} /></Suspense></GraphBoundary>
+      ? <GraphBoundary onError={() => setUnavailable(true)}><Suspense fallback={<div className="map-stage map-loading"><span className="spinner" />Loading 3D map</div>}><ThreeGraph repo={repo} selected={selected} onSelect={onSelect} scope={scope} onUnavailable={() => setUnavailable(true)} /></Suspense></GraphBoundary>
       : <FlatGraph repo={repo} selected={selected} onSelect={onSelect} onShowModule={onShowModule} />}
     <div className="map-footer"><div className="map-selection"><code>{selected.path}</code><span><i className="key key-in" />Used by {plural(usedBy, 'file')}</span><span><i className="key key-out" />Imports {plural(selected.dependencies.length, 'file')}</span></div><button className="button" onClick={onShowSource}><FileCode2 size={16} aria-hidden="true" />View source</button></div>
   </section>
@@ -44,7 +45,7 @@ function FlatGraph({ repo, selected, onSelect, onShowModule }: MapProps & { onSh
     <h3>{side === 'in' ? 'Used by' : 'Imports'}</h3>
     <div className="flat-nodes">{paths.slice(0, LIMIT).map((path) => <button key={path} className="flat-node" title={path} onClick={() => onSelect(path)}><strong>{fileName(path)}</strong><small>{folderName(path)}</small></button>)}
       {paths.length > LIMIT && <button className="flat-node flat-more" onClick={onShowModule}>{paths.length - LIMIT} more in Modules</button>}
-      {!paths.length && <p className="flat-none">{side === 'in' ? 'No local file imports this.' : 'No relative imports.'}</p>}</div>
+      {!paths.length && <p className="flat-none">{side === 'in' ? 'No local file imports this.' : 'No local imports.'}</p>}</div>
   </div>
   // Rows have a fixed height, so the connector geometry needs no DOM measurement.
   const links = (count: number, side: 'in' | 'out') => { const height = Math.max(count, 1) * ROW; return <svg className={`flat-links flat-links-${side}`} style={{ height }} viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" aria-hidden="true">{Array.from({ length: count }, (_, index) => { const y = index * ROW + ROW / 2; const mid = height / 2; return <path key={index} vectorEffect="non-scaling-stroke" d={side === 'in' ? `M0 ${y}C50 ${y} 50 ${mid} 100 ${mid}` : `M0 ${mid}C50 ${mid} 50 ${y} 100 ${y}`} /> })}</svg> }

@@ -1,7 +1,9 @@
 import type { RepoModel } from './analyzer'
 
-/** Negative hops import the selected file; positive hops are imported by it. */
-export type GraphNode = { path: string; hop: number }
+/** `hop` for files with no direct link to the selected one, used by the whole-project map. */
+export const UNRELATED = 99
+/** Negative hops import the selected file; positive hops are imported by it. `layer` overrides where the node is drawn. */
+export type GraphNode = { path: string; hop: number; layer?: number }
 export type GraphEdge = { from: string; to: string }
 export type Neighbourhood = { nodes: GraphNode[]; edges: GraphEdge[]; hiddenCount: number }
 
@@ -59,4 +61,135 @@ export function tracePath(repo: RepoModel, start: string, end: string) {
     }
   }
   return []
+}
+
+/** The files most other files touch, tests aside: usually the quickest way into an unfamiliar codebase. */
+export function mostConnected(repo: RepoModel, limit: number) {
+  const totals = new Map<string, { path: string; usedBy: number; imports: number }>()
+  const tests = new Set(repo.tests)
+  const entry = (path: string) => { let item = totals.get(path); if (!item) totals.set(path, item = { path, usedBy: 0, imports: 0 }); return item }
+  for (const edge of repo.edges) if (!tests.has(edge.from) && !tests.has(edge.to)) { entry(edge.from).imports++; entry(edge.to).usedBy++ }
+  return [...totals.values()].sort((a, b) => (b.usedBy + b.imports) - (a.usedBy + a.imports) || b.usedBy - a.usedBy).slice(0, limit)
+}
+
+/** A good first file to show: the one with the most links on its weaker side, so both directions are visible. */
+export function startingFile(repo: RepoModel) {
+  const both = mostConnected(repo, Infinity).sort((a, b) => Math.min(b.usedBy, b.imports) - Math.min(a.usedBy, a.imports))
+  const best = both[0]
+  return best && Math.min(best.usedBy, best.imports) > 0 ? best.path : repo.entrypoints[0] ?? repo.routes[0]?.file ?? best?.path ?? repo.files[0]?.path ?? ''
+}
+
+/** The file furthest from `start` by shortest path, which makes the most informative default trace. */
+export function furthestFrom(repo: RepoModel, start: string) {
+  const adjacency = new Map<string, string[]>()
+  for (const edge of repo.edges) { const list = adjacency.get(edge.from); if (list) list.push(edge.to); else adjacency.set(edge.from, [edge.to]) }
+  const seen = new Set([start])
+  const queue = [start]
+  for (let head = 0; head < queue.length; head++) for (const next of adjacency.get(queue[head]) ?? []) if (!seen.has(next)) { seen.add(next); queue.push(next) }
+  return queue[queue.length - 1]
+}
+
+const MAX_LAYERS = 7
+
+/** Every linked file, layered so that importers come before the files they import. */
+export function wholeProject(repo: RepoModel, selected: string, limit: number): Neighbourhood {
+  const outgoing = new Map<string, string[]>()
+  const imported = new Set<string>()
+  const linked = new Set<string>()
+  for (const { from, to } of repo.edges) { const list = outgoing.get(from); if (list) list.push(to); else outgoing.set(from, [to]); imported.add(to); linked.add(from).add(to) }
+
+  const ranked = mostConnected(repo, Infinity).map((item) => item.path)
+  const known = new Set(ranked)
+  for (const path of linked) if (!known.has(path)) ranked.push(path)
+  // Depth-first order puts importers before what they import. Files only reachable through a cycle start last.
+  const seen = new Set<string>()
+  const finished: string[] = []
+  for (const root of [...ranked.filter((path) => !imported.has(path)), ...ranked]) {
+    if (seen.has(root)) continue
+    seen.add(root)
+    const work = [{ path: root, next: 0 }]
+    while (work.length) {
+      const frame = work[work.length - 1]
+      const target = outgoing.get(frame.path)?.[frame.next++]
+      if (target === undefined) { finished.push(frame.path); work.pop() } else if (!seen.has(target)) { seen.add(target); work.push({ path: target, next: 0 }) }
+    }
+  }
+  // Each file sits one layer past its furthest importer, so links read in one direction unless they close a loop.
+  const position = new Map(finished.reverse().map((path, index) => [path, index]))
+  const layers = new Map<string, number>()
+  let deepest = 0
+  for (const path of position.keys()) {
+    const layer = layers.get(path) ?? 0
+    layers.set(path, layer)
+    deepest = Math.max(deepest, layer)
+    for (const target of outgoing.get(path) ?? []) if (position.get(target)! > position.get(path)!) layers.set(target, Math.max(layers.get(target) ?? 0, layer + 1))
+  }
+  // Deep projects share layers rather than stretching past the screen.
+  if (deepest >= MAX_LAYERS) for (const [path, layer] of layers) layers.set(path, Math.floor((layer * MAX_LAYERS) / (deepest + 1)))
+
+  const usedBy = new Set(repo.edges.filter((edge) => edge.to === selected).map((edge) => edge.from))
+  const imports = new Set(outgoing.get(selected))
+  const hop = (path: string) => imports.has(path) ? 1 : usedBy.has(path) ? -1 : UNRELATED
+  const chosen = ranked.slice(0, limit)
+  const nodes: GraphNode[] = [{ path: selected, hop: 0, layer: layers.get(selected) ?? 0 }]
+  // Paths are sorted so that files keep their place when the selection changes.
+  for (const path of chosen.filter((item) => item !== selected).sort()) nodes.push({ path, hop: hop(path), layer: layers.get(path) })
+  const visible = new Set(nodes.map((node) => node.path))
+  return { nodes, edges: repo.edges.filter((edge) => visible.has(edge.from) && visible.has(edge.to)), hiddenCount: repo.files.length - nodes.length }
+}
+
+/** Groups of files that import each other in a loop, each with one concrete loop to follow. */
+export function importCycles(repo: RepoModel) {
+  const adjacency = new Map<string, string[]>()
+  for (const { from, to } of repo.edges) { const list = adjacency.get(from); if (list) list.push(to); else adjacency.set(from, [to]) }
+  const order = new Map<string, number>()
+  const low = new Map<string, number>()
+  const stack: string[] = []
+  const active = new Set<string>()
+  const groups: string[][] = []
+  // Tarjan's algorithm with an explicit stack, so long import chains cannot overflow the call stack.
+  for (const root of adjacency.keys()) {
+    if (order.has(root)) continue
+    const work: { path: string; next: number }[] = [{ path: root, next: 0 }]
+    while (work.length) {
+      const frame = work[work.length - 1]
+      const { path } = frame
+      if (frame.next === 0) { order.set(path, order.size); low.set(path, order.get(path)!); stack.push(path); active.add(path) }
+      const target = adjacency.get(path)?.[frame.next++]
+      if (target !== undefined) {
+        if (!order.has(target)) work.push({ path: target, next: 0 })
+        else if (active.has(target)) low.set(path, Math.min(low.get(path)!, order.get(target)!))
+        continue
+      }
+      work.pop()
+      const parent = work[work.length - 1]
+      if (parent) low.set(parent.path, Math.min(low.get(parent.path)!, low.get(path)!))
+      if (low.get(path) !== order.get(path)) continue
+      const group: string[] = []
+      let member: string
+      do { member = stack.pop()!; active.delete(member); group.push(member) } while (member !== path)
+      if (group.length > 1) groups.push(group)
+    }
+  }
+  return groups.map((group) => {
+    const members = new Set(group)
+    const start = [...group].sort()[0]
+    const previous = new Map<string, string>()
+    const queue = [start]
+    let last = start
+    search: for (let head = 0; head < queue.length; head++) for (const next of adjacency.get(queue[head]) ?? []) {
+      if (next === start) { last = queue[head]; break search }
+      if (members.has(next) && !previous.has(next)) { previous.set(next, queue[head]); queue.push(next) }
+    }
+    const loop = [last]
+    while (loop[0] !== start) loop.unshift(previous.get(loop[0])!)
+    return { files: group.length, loop }
+  }).sort((a, b) => b.files - a.files)
+}
+
+/** Code that no mapped file imports, leaving out files that tools and frameworks load by name. */
+export function unimportedFiles(repo: RepoModel) {
+  const reached = new Set([...repo.edges.map((edge) => edge.to), ...repo.entrypoints, ...repo.tests, ...repo.routes.map((route) => route.file)])
+  const byConvention = /\.d\.[cm]?ts$|\.config\.[cm]?[jt]s$|\.(stories|setup|mock|bench)\.|(^|\/)(scripts?|bin|e2e|cypress|__mocks__|\.[^/]+)\/|(^|\/)(layout|template|loading|error|not-found|global-error|default|middleware|proxy|instrumentation|instrumentation-client|sitemap|robots|manifest|opengraph-image|icon|_app|_document|_error|sw|service-worker)\.[cm]?[jt]sx?$/i
+  return repo.files.filter((file) => /\.([cm]?[jt]s|[jt]sx)$/i.test(file.path) && !reached.has(file.path) && !byConvention.test(file.path)).map((file) => file.path)
 }

@@ -1,6 +1,6 @@
-import type { ReactNode } from 'react'
+import { memo, type ReactNode } from 'react'
 import { BookOpen, FileCode2, FileJson, FileText, Palette } from 'lucide-react'
-import type { RepoFile } from '../analyzer'
+import { isCode, type RepoFile } from '../analyzer'
 import { fileName, folderName } from '../graph'
 
 export function PanelHeader({ title, meta, action }: { title: string; meta?: string; action?: ReactNode }) {
@@ -16,7 +16,7 @@ export function FileIcon({ path }: { path: string }) {
   if (/\.json$/i.test(path)) return <FileJson {...props} />
   if (/\.mdx?$/i.test(path)) return <BookOpen {...props} />
   if (/\.s?css$/i.test(path)) return <Palette {...props} />
-  if (/\.([tj]sx?|[mc]js)$/i.test(path)) return <FileCode2 {...props} />
+  if (isCode(path)) return <FileCode2 {...props} />
   return <FileText {...props} />
 }
 
@@ -25,6 +25,7 @@ export function FileLabel({ path }: { path: string }) {
   return <span className="file-label"><strong>{fileName(path)}</strong><small>{folderName(path)}</small></span>
 }
 
-export function FileRow({ file, selected, onSelect, meta }: { file: RepoFile; selected: boolean; onSelect: (path: string) => void; meta: string }) {
+// Memoised because a project can list 1,500 of these and only two change per selection.
+export const FileRow = memo(function FileRow({ file, selected, onSelect, meta }: { file: RepoFile; selected: boolean; onSelect: (path: string) => void; meta: string }) {
   return <button className="row" aria-current={selected || undefined} title={file.path} onClick={() => onSelect(file.path)}><FileIcon path={file.path} /><FileLabel path={file.path} /><span className="row-meta">{meta}</span></button>
-}
+})
